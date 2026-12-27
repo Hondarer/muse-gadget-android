@@ -25,7 +25,7 @@ subprojects {
         sourceSets.getByName("main").assets.directories.add(noticeDir.absolutePath)
         namespace = "jp.nuits.muse." + project.name.replace("-", "")
         compileSdk = 35
-        defaultConfig { minSdk = 30 }
+        defaultConfig { minSdk = 28 }
         compileOptions {
             sourceCompatibility = JavaVersion.VERSION_17
             targetCompatibility = JavaVersion.VERSION_17
