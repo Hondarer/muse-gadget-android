@@ -9,6 +9,9 @@
 #include <unistd.h>
 
 #include "ww_runner.h"
+#include "window_score.h"
+
+ww_detector_t *muse_ww_detector(ww_runner_t *runner);
 
 typedef struct muse_ww_resampler muse_ww_resampler_t;
 muse_ww_resampler_t *muse_ww_resampler_create(void);
@@ -20,12 +23,15 @@ typedef struct {
     ww_runner_t *runner;
     muse_ww_resampler_t *resampler;
     float peak_score;
+    float peak_mean;
     uint8_t *model; /* ww_runner borrows this until destroy. */
 } jni_ww_ctx_t;
 
 static void on_score_cb(void *user_ctx, float probability) {
     jni_ww_ctx_t *ctx = (jni_ww_ctx_t *)user_ctx;
-    if (ctx != NULL && probability > ctx->peak_score) {
+    float mean = muse_window_score(muse_ww_detector(ctx->runner), probability);
+    if (mean > ctx->peak_mean) ctx->peak_mean = mean;
+    if (probability > ctx->peak_score) {
         ctx->peak_score = probability;
     }
 }
@@ -132,7 +138,8 @@ JNIEXPORT jboolean JNICALL
 Java_jp_nuits_muse_wakeword_MuseWakeWordNative_nativeReset(
     JNIEnv *env,
     jclass clazz,
-    jlong handle
+    jlong handle,
+    jfloat threshold
 ) {
     (void)env;
     (void)clazz;
@@ -142,7 +149,9 @@ Java_jp_nuits_muse_wakeword_MuseWakeWordNative_nativeReset(
     }
     muse_ww_resampler_reset(ctx->resampler);
     ww_runner_reset(ctx->runner);
+    if (threshold > 0.0f) muse_ww_detector(ctx->runner)->cutoff = threshold;
     ctx->peak_score = 0.0f;
+    ctx->peak_mean = 0.0f;
     return ww_runner_ok(ctx->runner) ? JNI_TRUE : JNI_FALSE;
 }
 
@@ -222,4 +231,17 @@ Java_jp_nuits_muse_wakeword_MuseWakeWordNative_nativeTakePeakScore(
     float score = ctx->peak_score;
     ctx->peak_score = 0.0f;
     return score;
+}
+
+JNIEXPORT jfloat JNICALL
+Java_jp_nuits_muse_wakeword_MuseWakeWordNative_nativeTakePeakWindowMean(
+    JNIEnv *env, jclass clazz, jlong handle
+) {
+    (void)env;
+    (void)clazz;
+    jni_ww_ctx_t *ctx = (jni_ww_ctx_t *)(uintptr_t)handle;
+    if (ctx == NULL) return 0.0f;
+    float mean = ctx->peak_mean;
+    ctx->peak_mean = 0.0f;
+    return mean;
 }
