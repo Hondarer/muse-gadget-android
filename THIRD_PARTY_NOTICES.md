@@ -27,7 +27,8 @@ patent license references.
 ## wakeword
 
 `libmuse_wakeword.so` for armeabi-v7a and arm64-v8a incorporates the SDK's
-runner, resampler and unmodified `hey_muse.pte`. See
+runner, resampler and unmodified `hey_muse.pte`. The Android bridge adds
+cutoff selection and window score reporting around the upstream runner. See
 `wakeword/ATTRIBUTION.md` for the model training data credits.
 
 * [ExecuTorch](https://github.com/pytorch/executorch) 1.6.0-dev.20261112

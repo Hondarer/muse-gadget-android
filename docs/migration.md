@@ -2,6 +2,13 @@
 
 このブランチの API と既定値を記載する。取得するタグは[最新の正式 Release](https://github.com/nuitsjp/muse-gadget-android/releases/latest)で確認し、使用する全モジュールを同じ版にそろえる。
 
+## Hey Muse の感度調整
+
+従来の `WakeSensitivity` 3段階は引き続き使える。個別の閾値を指定する場合は
+`WakeWordDetector.resetWithThreshold(0.13f)` で判定履歴を消去する。値は 0 より大きく 1 未満で、低いほど誤検知が増える可能性がある。以降の `reset()` でも指定値を維持する。
+
+`takePeakWindowMean()` は前回の読み取りまたはリセット以降、検知判定の対象になった直近5回の推論スコアの平均の最大値を返す。検知直後の抑止期間と5回に満たない区間は集計せず、対象がなければ 0 を返す。単発の最大値を返す `takePeakScore()` とは別々に読み取れる。検知の成否には `feed24k()` の戻り値を使う。
+
 ## サイドチャットで通話する
 
 `vmId` には接続対象の VM、`threadId` にはアプリが選択したサイドチャットの ID を渡す。メインなら `null` とする。空文字や空白だけの値は拒否される。通話の `callId` や準備応答の `sessionId` をチャットの ID として使わない。

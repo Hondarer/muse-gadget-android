@@ -22,7 +22,10 @@ object MuseWakeWordNative {
     external fun nativeDestroy(handle: Long)
 
     @JvmStatic
-    external fun nativeReset(handle: Long): Boolean
+    external fun nativeReset(handle: Long, threshold: Float): Boolean
+
+    @JvmStatic
+    external fun nativeTakePeakWindowMean(handle: Long): Float
 
     @JvmStatic
     external fun nativeFeed24k(handle: Long, pcm24k: ShortArray, frames: Int): Int
@@ -68,10 +71,24 @@ class WakeWordDetector(
         }
     }
 
-    override fun reset() {
+    /** Highest eligible five-inference mean since the last read or reset. */
+    fun takePeakWindowMean(): Float = synchronized(lock) {
+        check(handle != 0L) { "WakeWordDetector is closed" }
+        MuseWakeWordNative.nativeTakePeakWindowMean(handle)
+    }
+
+    override fun reset() = resetRunner(0f)
+
+    /** Clear the stream and select a custom cutoff. Plain reset() keeps this cutoff. */
+    fun resetWithThreshold(threshold: Float) {
+        require(threshold > 0f && threshold < 1f)
+        resetRunner(threshold)
+    }
+
+    private fun resetRunner(threshold: Float) {
         synchronized(lock) {
             check(handle != 0L) { "WakeWordDetector is closed" }
-            if (!MuseWakeWordNative.nativeReset(handle)) {
+            if (!MuseWakeWordNative.nativeReset(handle, threshold)) {
                 throw IllegalStateException("Hey Muse native runner reset failed")
             }
         }
