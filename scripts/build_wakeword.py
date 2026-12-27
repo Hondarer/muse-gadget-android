@@ -350,5 +350,5 @@ def build(abi: str, target: str) -> None:
 
 
 if __name__ == "__main__":
-    build("armeabi-v7a", "armv7a-linux-androideabi30")
-    build("arm64-v8a", "aarch64-linux-android30")
+    build("armeabi-v7a", "armv7a-linux-androideabi28")
+    build("arm64-v8a", "aarch64-linux-android28")

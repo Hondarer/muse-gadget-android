@@ -1,6 +1,8 @@
 # muse-gadget-android
 
-Wi-Fi 経由で Muse VM へ接続する Android 向け Kotlin ライブラリです。[Meta Muse Gadget SDK](https://github.com/meta/muse-gadget-sdk) のプロトコルを実装しています。Android 11（API 30）以上を対象とし、UI や端末の操作は利用アプリで実装します。
+Wi-Fi 経由で Muse VM へ接続する Android 向け Kotlin ライブラリです。[Meta Muse Gadget SDK](https://github.com/meta/muse-gadget-sdk) のプロトコルを実装しています。UI や端末の操作は利用アプリで実装します。
+
+最低対応バージョンは v0.3.0 から Android 9（API 28）です。v0.1.0 と v0.2.0 は Android 11（API 30）以上が必要です。
 
 | AAR | 機能 | 依存関係 |
 |---|---|---|
