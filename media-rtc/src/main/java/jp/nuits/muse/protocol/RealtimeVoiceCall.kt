@@ -554,7 +554,8 @@ class RealtimeVoiceCall(
                 playback.observe()
                 // Muse's reply counts until all of its audio has played, so silence is counted only after it.
                 val busy = isVoiceReplyBusy(turns, playback)
-                if (overallDue(elapsed, overallMs, busy, graceMs)) return "overall_timeout"
+                val overallBusy = busy || playback.withinReplySettle()
+                if (overallDue(elapsed, overallMs, overallBusy, graceMs)) return "overall_timeout"
                 if (ready.isCompleted) {
                     val expired = silenceTimer?.expired(busy, now)
                         ?: (!turns.busy && now - playback.lastActivity() >= idleMs)

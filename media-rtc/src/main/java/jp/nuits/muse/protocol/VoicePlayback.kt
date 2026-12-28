@@ -37,6 +37,7 @@ internal class VoicePlayback(
     private var quietSinceAudible = 0L
     private var lastSeen = 0L
     private var lastMoved = 0L
+    private var speechEndMs = 0L
     private var playingUntil = 0L
     private var outputUntil = 0L
     private var waited = 0L
@@ -71,6 +72,10 @@ internal class VoicePlayback(
      */
     val replying get() = speaking || clock() - lastAudibleAt < REPLY_TAIL_MS &&
         (waitingBytes > 0 || queue.isNotEmpty() || (room != null && runCatching { sink.queuedBytes }.getOrDefault(0) > 0))
+
+    /** True while within [settleMs] after audible speaker output ended, bridging sentence gaps past overall limit. */
+    fun withinReplySettle(settleMs: Long = OVERALL_REPLY_SETTLE_MS): Boolean =
+        speechEndMs > 0L && clock() < speechEndMs + settleMs
 
     fun interrupt() {
         gate.interrupt()
@@ -196,6 +201,7 @@ internal class VoicePlayback(
             lastSeen = now
         } else {
             val finished = maxOf(now, lastSeen + duration(audibleQueued)) + outputLatencyMs()
+            speechEndMs = maxOf(speechEndMs, finished)
             playingUntil = maxOf(playingUntil, finished + SETTLE_MS)
             audibleQueued = 0
         }
@@ -236,6 +242,7 @@ internal class VoicePlayback(
         audibleQueued = 0
         quietSinceAudible = 0
         receivedAudio = false
+        speechEndMs = 0L
         playingUntil = flushedPlayingUntil
         outputUntil = 0
         waited = 0
@@ -274,7 +281,9 @@ internal class VoicePlayback(
         outputUntil = now + duration(pending)
         if (next.audible) {
             audibleFrames--
-            playingUntil = outputUntil + outputLatencyMs() + SETTLE_MS
+            val finished = outputUntil + outputLatencyMs()
+            speechEndMs = maxOf(speechEndMs, finished)
+            playingUntil = finished + SETTLE_MS
             activity = now
             quietSinceAudible = 0
             lastSeen = now

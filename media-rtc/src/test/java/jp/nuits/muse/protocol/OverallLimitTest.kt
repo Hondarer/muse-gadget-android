@@ -71,4 +71,42 @@ class OverallLimitTest {
         assertFalse(isVoiceReplyBusy(turns, playback))
         assertTrue(overallDue(305_000, 300_000, isVoiceReplyBusy(turns, playback), graceMs))
     }
+
+    @Test fun bridgesInterSentencePausePastOverallLimitAndEndsAfterThreeSecondsOrFlush() {
+        var now = 10_000L
+        val turns = VoiceTurns {}
+        val sink = object : VoicePcmSink {
+            override val queueCapacityBytes = 0
+            override val queuedBytes = 0
+            override fun writePcm(pcm: ByteArray): Int = pcm.size
+            override fun flushPcm(): Int = 0
+        }
+        val playback = VoicePlayback(sink, halfDuplex = true, emit = {}, clock = { now })
+
+        val audibleFrame = ByteArray(RealtimeVoiceCall.FRAME_BYTES) { if (it % 2 == 0) 0 else 20 }
+        val delta = JSONObject().put("type", "response.output_audio.delta")
+        playback.audio(delta, audibleFrame, ready = true, latest = "r1")
+        playback.play() // 40 ms audible frame -> speechEndMs = 10_040
+
+        // 1.5 s inter-sentence gap (> 200 ms SETTLE_MS, < 3,000 ms OVERALL_REPLY_SETTLE_MS) stays protected.
+        now = 10_040L + 1_500L
+        assertFalse(isVoiceReplyBusy(turns, playback))
+        assertTrue(playback.withinReplySettle())
+        assertFalse(overallDue(301_500, 300_000, isVoiceReplyBusy(turns, playback) || playback.withinReplySettle(), graceMs))
+
+        // Just before 3.0 s stays protected; at 3.0 s of silence the call ends cleanly.
+        now = 10_040L + OVERALL_REPLY_SETTLE_MS - 1L
+        assertTrue(playback.withinReplySettle())
+        now = 10_040L + OVERALL_REPLY_SETTLE_MS
+        assertFalse(playback.withinReplySettle())
+        assertTrue(overallDue(303_000, 300_000, isVoiceReplyBusy(turns, playback) || playback.withinReplySettle(), graceMs))
+
+        // Explicit flush / barge-in clears the settle window immediately.
+        playback.audio(delta, audibleFrame, ready = true, latest = "r2")
+        playback.play()
+        now += 100L
+        assertTrue(playback.withinReplySettle())
+        playback.flush()
+        assertFalse(playback.withinReplySettle())
+    }
 }

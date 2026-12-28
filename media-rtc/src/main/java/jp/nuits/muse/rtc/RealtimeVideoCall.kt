@@ -71,6 +71,8 @@ class RealtimeVideoCall(
     private var playbackBytes = 0
 
     @Volatile
+    private var speechEndMs = 0L
+    @Volatile
     private var playingUntilMs = monotonicMs() - 300
     @Volatile
     private var videoStarted = false
@@ -89,6 +91,7 @@ class RealtimeVideoCall(
             playbackBytes = 0
         }
         playingUntilMs = monotonicMs() - 300
+        speechEndMs = 0L
         try {
             sinkRef?.flushPcm()
         } catch (_: Exception) {
@@ -271,7 +274,8 @@ class RealtimeVideoCall(
             val now = monotonicMs()
             if (rtc.lost.isCompleted || now - rtc.lastMediaMs.get() > mediaMs) return "media_lost"
             val playing = now < playingUntilMs || synchronized(playbackLock) { playbackQueue.isNotEmpty() }
-            if (overallDue(now - started, overallMs, playing, graceMs)) return "overall_timeout"
+            val overallBusy = playing || (speechEndMs > 0L && now < speechEndMs + OVERALL_REPLY_SETTLE_MS)
+            if (overallDue(now - started, overallMs, overallBusy, graceMs)) return "overall_timeout"
             if (silenceTimer?.expired(playing, now) ?: (!playing && now - activityMs >= idleMs)) return "idle_timeout"
             delay(100)
         }
@@ -333,7 +337,9 @@ class RealtimeVideoCall(
             } else duration
             if (audible) {
                 val outLatency = safeDeviceLatencyMs { sink.outputLatencyMs }
-                playingUntilMs = maxOf(playingUntilMs, now + heldMs + outLatency + RealtimeVoiceCall.SETTLE_MS)
+                val finished = now + heldMs + outLatency
+                speechEndMs = maxOf(speechEndMs, finished)
+                playingUntilMs = maxOf(playingUntilMs, finished + RealtimeVoiceCall.SETTLE_MS)
                 activityMs = now
             }
             val active = now < playingUntilMs
