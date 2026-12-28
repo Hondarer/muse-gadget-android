@@ -19,3 +19,6 @@ internal fun graceTimeoutMs(seconds: Double): Long {
  */
 fun overallDue(elapsedMs: Long, overallMs: Long, busy: Boolean, graceMs: Long = 0L): Boolean =
     elapsedMs >= overallMs && (!busy || graceMs <= 0L || elapsedMs - overallMs >= graceMs)
+
+internal fun isVoiceReplyBusy(turns: VoiceTurns, playback: VoicePlayback): Boolean =
+    turns.working || playback.held || playback.replying
