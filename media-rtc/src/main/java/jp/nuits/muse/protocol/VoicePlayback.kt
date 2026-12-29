@@ -37,6 +37,7 @@ internal class VoicePlayback(
     private var quietSinceAudible = 0L
     private var lastSeen = 0L
     private var lastMoved = 0L
+    private var speechEndMs = 0L
     private var playingUntil = 0L
     private var outputUntil = 0L
     private var waited = 0L
@@ -60,6 +61,21 @@ internal class VoicePlayback(
     val audible get() = audibleFrames > 0 || audibleQueued > 0 || clock() < playingUntil
     val gated get() = held || halfDuplex && (audibleFrames > 0 || audibleQueued > 0 || clock() < playingUntil + inputLatencyMs())
     val speaking get() = audible || response != null
+
+    private var lastAudibleAt = 0L
+
+    /**
+     * Muse's reply is not over: it is [speaking], or some of its audio still waits anywhere (to be
+     * confirmed, in this queue, or in the device's buffer), quiet stretches between sentences
+     * included. The silence timer starts only once this is false. Audio left long after the last
+     * audible frame (a stream of silence) no longer counts, after [REPLY_TAIL_MS].
+     */
+    val replying get() = speaking || clock() - lastAudibleAt < REPLY_TAIL_MS &&
+        (waitingBytes > 0 || queue.isNotEmpty() || (room != null && runCatching { sink.queuedBytes }.getOrDefault(0) > 0))
+
+    /** True while within [settleMs] after audible speaker output ended, bridging sentence gaps past overall limit. */
+    fun withinReplySettle(settleMs: Long = OVERALL_REPLY_SETTLE_MS): Boolean =
+        speechEndMs > 0L && clock() < speechEndMs + settleMs
 
     fun interrupt() {
         gate.interrupt()
@@ -121,6 +137,7 @@ internal class VoicePlayback(
             val slot = if (joins) last!! else Audio(id).also { waiting.add(it) }
             slot.data.write(pcm)
             waitingBytes += pcm.size
+            if (pcmRms(pcm) >= 300) lastAudibleAt = clock()
         } else enqueue(pcm, id)
     }
 
@@ -138,6 +155,7 @@ internal class VoicePlayback(
             val audible = pcmRms(part) >= 300
             queue.addLast(Frame(part, audible, id))
             if (audible) {
+                lastAudibleAt = clock()
                 audibleFrames++
                 if (halfDuplex) epoch++
                 active()
@@ -183,6 +201,7 @@ internal class VoicePlayback(
             lastSeen = now
         } else {
             val finished = maxOf(now, lastSeen + duration(audibleQueued)) + outputLatencyMs()
+            speechEndMs = maxOf(speechEndMs, finished)
             playingUntil = maxOf(playingUntil, finished + SETTLE_MS)
             audibleQueued = 0
         }
@@ -223,6 +242,7 @@ internal class VoicePlayback(
         audibleQueued = 0
         quietSinceAudible = 0
         receivedAudio = false
+        speechEndMs = 0L
         playingUntil = flushedPlayingUntil
         outputUntil = 0
         waited = 0
@@ -261,7 +281,9 @@ internal class VoicePlayback(
         outputUntil = now + duration(pending)
         if (next.audible) {
             audibleFrames--
-            playingUntil = outputUntil + outputLatencyMs() + SETTLE_MS
+            val finished = outputUntil + outputLatencyMs()
+            speechEndMs = maxOf(speechEndMs, finished)
+            playingUntil = finished + SETTLE_MS
             activity = now
             quietSinceAudible = 0
             lastSeen = now
@@ -291,3 +313,6 @@ internal class VoicePlayback(
         }
     }
 }
+
+/** How long after Muse's last audible frame leftover reply audio still counts as its reply. */
+internal const val REPLY_TAIL_MS = 10_000L

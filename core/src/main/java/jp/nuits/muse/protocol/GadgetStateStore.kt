@@ -7,6 +7,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.UUID
@@ -147,14 +148,51 @@ class GadgetStateStore(internal val dir: File) {
     private val rotationFile = File(dir, ".rotation.json")
     private val heldFile = File(dir, ".pairing.held")
 
+    init {
+        synchronized(lock) {
+            dir.listFiles()?.filter { f ->
+                f.name.endsWith(".tmp") &&
+                    (f.name.startsWith(".${sdkTokenFile.name}.") || f.name.startsWith(".${pairingFile.name}."))
+            }?.forEach { it.delete() }
+        }
+    }
+
     /** A refused refresh following an interrupted rotation. No credentials survive in this note. */
     fun heldPairing(): HeldPairing? = synchronized(lock) {
         val note = readJson(heldFile) ?: return null
         HeldPairing(note.optString("node_id"), note.optLong("held_at"))
     }
 
+    // loadPairing runs on every encrypted send (25+ times a second in a call). Keep a VALID result
+    // while both files' attributes (key, size, nanosecond mtime) stay unchanged and this store has
+    // not written them; other states are read afresh.
+    private var validCache: SavedPairingStatus? = null
+    private var validStamp: List<Any?> = emptyList()
+
+    private fun singleFileStamp(file: File): List<Any?> = try {
+        val attrs = Files.readAttributes(file.toPath(), BasicFileAttributes::class.java)
+        listOf(true, attrs.fileKey(), attrs.size(), attrs.lastModifiedTime())
+    } catch (_: Exception) {
+        listOf(file.exists())
+    }
+
+    private fun fileStamp(): List<Any?> = singleFileStamp(pairingFile) + singleFileStamp(rejectedFile)
+
+    private fun forgetPairingCache() {
+        validCache = null
+    }
+
     /** Pairing state as every reader sees it; reads any removal mark before pairing.json. */
     fun pairingState(): SavedPairingStatus = synchronized(lock) {
+        val stamp = fileStamp()
+        validCache?.let { if (stamp == validStamp) return it }
+        val st = readPairingState()
+        validCache = if (st.state == SavedPairingState.VALID) st else null
+        validStamp = stamp
+        st
+    }
+
+    private fun readPairingState(): SavedPairingStatus {
         val mark = readRejectMark()
         if (!pairingFile.exists()) return SavedPairingStatus(SavedPairingState.GONE, null)
         val raw = try {
@@ -178,6 +216,7 @@ class GadgetStateStore(internal val dir: File) {
 
     /** Marks a pairing removed or revoked by Muse so it is never reused across restarts. */
     fun markRejected(pairing: SavedPairing) = synchronized(lock) {
+        forgetPairingCache()
         writeAtomic(rejectedFile, JSONObject().put("pairing", pairingFingerprint(pairing)).toString())
     }
 
@@ -202,6 +241,7 @@ class GadgetStateStore(internal val dir: File) {
         crashReports.clear()
         rotationFile.delete()
         if (!hold) heldFile.delete()
+        forgetPairingCache()
         if (pairingFile.delete()) {
             rejectedFile.delete()
         }
@@ -279,6 +319,7 @@ class GadgetStateStore(internal val dir: File) {
         heldFile.delete()
         crashReports.clear()
         rotationFile.delete()
+        forgetPairingCache()
         writeAtomic(pairingFile, record.toJson().toString(2))
         rejectedFile.delete()
     }
@@ -287,6 +328,7 @@ class GadgetStateStore(internal val dir: File) {
         heldFile.delete()
         crashReports.clear()
         rotationFile.delete()
+        forgetPairingCache()
         pairingFile.delete()
         rejectedFile.delete()
     }
@@ -335,6 +377,7 @@ class GadgetStateStore(internal val dir: File) {
                     refreshToken = cleanRefresh,
                     accessTokenSavedAt = System.currentTimeMillis() / 1000L,
                 )
+                forgetPairingCache()
                 try {
                     writeFile(pairingFile, updated.toJson().toString(2))
                 } catch (_: Exception) {

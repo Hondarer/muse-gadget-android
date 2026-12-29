@@ -24,6 +24,7 @@ class RealtimeVideoCall(
     micThreshold: Int = 0,
     idleTimeoutSec: Double = 45.0,
     overallTimeoutSec: Double = 300.0,
+    overallGraceSec: Double = 0.0,
     readyTimeoutSec: Double = 35.0,
     cleanupTimeoutSec: Double = 10.0,
     mediaTimeoutSec: Double = 10.0,
@@ -35,6 +36,7 @@ class RealtimeVideoCall(
     private val microphone = VideoInput(micThreshold)
     private val idleMs = timeoutMs(idleTimeoutSec)
     private val overallMs = timeoutMs(overallTimeoutSec)
+    private val graceMs = graceTimeoutMs(overallGraceSec)
     private val readyMs = timeoutMs(readyTimeoutSec)
     private val mediaMs = timeoutMs(mediaTimeoutSec)
     val callId get() = admission.id
@@ -69,6 +71,8 @@ class RealtimeVideoCall(
     private var playbackBytes = 0
 
     @Volatile
+    private var speechEndMs = 0L
+    @Volatile
     private var playingUntilMs = monotonicMs() - 300
     @Volatile
     private var videoStarted = false
@@ -87,6 +91,7 @@ class RealtimeVideoCall(
             playbackBytes = 0
         }
         playingUntilMs = monotonicMs() - 300
+        speechEndMs = 0L
         try {
             sinkRef?.flushPcm()
         } catch (_: Exception) {
@@ -147,17 +152,24 @@ class RealtimeVideoCall(
                 onEvent(VideoCallEvent.Connected(rtc.transportName))
                 val input = scope.async {
                     microphone.pump(source, realtimeInput,
-                        gated = { halfDuplex && monotonicMs() < playingUntilMs + 300 + safeDeviceLatencyMs { source.inputLatencyMs } },
+                        gated = {
+                            val now = monotonicMs()
+                            (graceMs > 0L && now - started >= overallMs) ||
+                                (halfDuplex && now < playingUntilMs + 300 + safeDeviceLatencyMs { source.inputLatencyMs })
+                        },
                         level = { rms, speech ->
-                            if (speech) {
+                            val pastLimit = graceMs > 0L && monotonicMs() - started >= overallMs
+                            if (speech && !pastLimit) {
                                 activityMs = monotonicMs()
                                 silenceTimer?.speech()
                             }
-                            onEvent(VideoCallEvent.AudioLevel(rms, false))
+                            onEvent(VideoCallEvent.AudioLevel(if (pastLimit) 0 else rms, false))
                         },
                     ) { pcm ->
                         checkOwner()
-                        rtc.sendAudio48k(pcm)
+                        if (graceMs <= 0L || monotonicMs() - started < overallMs) {
+                            rtc.sendAudio48k(pcm)
+                        }
                     }
                 }
                 val output = scope.async { play(sink, realtimeInput) }
@@ -261,8 +273,9 @@ class RealtimeVideoCall(
             checkOwner()
             val now = monotonicMs()
             if (rtc.lost.isCompleted || now - rtc.lastMediaMs.get() > mediaMs) return "media_lost"
-            if (now - started >= overallMs) return "overall_timeout"
-            val playing = now < playingUntilMs
+            val playing = now < playingUntilMs || synchronized(playbackLock) { playbackQueue.isNotEmpty() }
+            val overallBusy = playing || (speechEndMs > 0L && now < speechEndMs + OVERALL_REPLY_SETTLE_MS)
+            if (overallDue(now - started, overallMs, overallBusy, graceMs)) return "overall_timeout"
             if (silenceTimer?.expired(playing, now) ?: (!playing && now - activityMs >= idleMs)) return "idle_timeout"
             delay(100)
         }
@@ -324,7 +337,9 @@ class RealtimeVideoCall(
             } else duration
             if (audible) {
                 val outLatency = safeDeviceLatencyMs { sink.outputLatencyMs }
-                playingUntilMs = maxOf(playingUntilMs, now + heldMs + outLatency + RealtimeVoiceCall.SETTLE_MS)
+                val finished = now + heldMs + outLatency
+                speechEndMs = maxOf(speechEndMs, finished)
+                playingUntilMs = maxOf(playingUntilMs, finished + RealtimeVoiceCall.SETTLE_MS)
                 activityMs = now
             }
             val active = now < playingUntilMs

@@ -50,16 +50,44 @@ class CommandsTest {
     }
 
     @Test fun rejectsInvalidContracts() {
-        for (name in listOf("system.run", "file.read", "device.guide", "link.result", "x", "a..b",
+        for (name in listOf("system.run", "file.read", "device.guide", "device.skills", "link.result", "x", "a..b",
             "a.b-", "a.B", "1.a", "a." + "a".repeat(63))) {
             assertThrows(IllegalArgumentException::class.java) { cmd(name) }
         }
+        for (badCode in listOf("", "Bad", "1bad", "bad-code", "bad space", "a".repeat(33))) {
+            assertThrows(IllegalArgumentException::class.java) { CommandFailure(badCode, "nope") }
+        }
+        CommandFailure("a" + "0".repeat(31), "ok")
         cmd("a." + "b".repeat(62), 600_000)
         cmd("a1.b_c.d", 1)
         for (ms in listOf(0L, 600_001L)) assertThrows(IllegalArgumentException::class.java) { cmd("a.b", ms) }
         assertThrows(IllegalArgumentException::class.java) {
             CommandDispatcher(device, listOf(cmd("a.b"), cmd("a.b")), "id")
         }
+        assertTrue(Command("a.short", "あ".repeat(100)) { it }.followsSkillRules)
+        assertFalse(Command("a.long_desc", "あ".repeat(101)) { it }.followsSkillRules)
+        assertFalse(Command("a." + "b".repeat(47), "ok") { it }.followsSkillRules)
+    }
+
+    @Test fun deviceSkillsListsAcceptedCommandsAndUnknownReturnsUnknownSkill() = runBlocking {
+        val first = Command("screen.brightness", "Set brightness",
+            required = mapOf("percent" to Parameter(JsonType.INTEGER, "0..100"))) { it }
+        val oversized = Command("big.read", "あ".repeat(90_000)) { it }
+        val events = mutableListOf<String>()
+        val dispatcher = CommandDispatcher(device, listOf(first, oversized), "id",
+            onCommandEvent = { n, e -> events += "$n $e" })
+        val skillsReply = dispatcher.dispatch("s1", "device.skills", JSONObject()) { true }!!
+        assertTrue(skillsReply.getBoolean("ok"))
+        val payload = skillsReply.getJSONObject("payload")
+        assertEquals(1, payload.getInt("v"))
+        val skills = payload.getJSONArray("skills")
+        assertEquals(1, skills.length())
+        assertEquals("screen.brightness", skills.getJSONObject(0).getString("name"))
+        val unknown = dispatcher.dispatch("u1", "no.such", JSONObject()) { true }!!
+        assertFalse(unknown.getBoolean("ok"))
+        assertEquals(CommandCodes.UNKNOWN_SKILL, unknown.getJSONObject("error").getString("code"))
+        assertTrue("device.skills ok" in events)
+        assertTrue("unknown unknown_skill" in events)
     }
 
     @Test fun registrationBudgetControlsExecutionAndIncludesGrace() = runBlocking {
@@ -117,11 +145,12 @@ class CommandsTest {
             Command("a.sleep", "sleep", timeoutMs = 20) {
                 try { awaitCancellation() } finally { cancelled = true }
             },
+            Command("a.cancel", "cancel") { throw CancellationException("self-cancelled") },
             Command("a.large", "large") { JSONObject().put("text", "あ".repeat(33000)) },
             Command("a.escape", "escape") { JSONObject().put("text", "\u0001".repeat(17000)) },
             Command("a.throw", "fail") { throw IllegalArgumentException("secret") },
         ), "id")
-        for (name in listOf("a.sleep", "a.large", "a.escape", "a.throw")) {
+        for (name in listOf("a.sleep", "a.cancel", "a.large", "a.escape", "a.throw")) {
             val r = dispatcher.dispatch("i", name, JSONObject()) { true }!!
             assertEquals("link.result", r.getString("method"))
             assertFalse(r.getBoolean("ok"))

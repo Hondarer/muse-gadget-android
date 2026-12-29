@@ -46,8 +46,8 @@ suspend fun talk(store: GadgetStateStore, vmId: String, threadId: String?): Stri
 | 項目 | 移行時に確認すること |
 |---|---|
 | 画面と無音終了 | 音声の `screen` は既定で false。画面付き端末は true を明示する。アプリ独自の短いカウントダウンには `silenceTimer` を渡す。 |
-| 期限 | 無音45秒、全体300秒、準備35秒、終了10秒。映像通話はメディア未着10秒。引数名は順に `idleTimeoutSec`、`overallTimeoutSec`、`readyTimeoutSec`、`cleanupTimeoutSec`、`mediaTimeoutSec`。 |
-| PCM 入力 | 24 kHz モノラル PCM16LE。自作のマイクは `VoicePcmSource.realtime = true` を明示する。保留中のライブ音声を捨て、有限入力では待機する。入力をキューで渡す場合は残量ゼロも `backlogBytes()` で報告する。 `null` はキューなしを表す。端末固有の入出力遅延がある場合は `VoicePcmSource.inputLatencyMs` / `VoicePcmSink.outputLatencyMs`（最大 2000 ms、既定 0）または `AndroidPcm24kTrack(queueFrames, outputLatencyMs)` / `AndroidMic24kCapture(inputLatencyMs)` で指定でき、半二重の抑止と通話終了時の再生待ちに反映される。 |
+| 期限 | 無音45秒、全体300秒、全体上限到達時の返答完了猶予0秒（`overallGraceSec`、推奨上限 `DEFAULT_OVERALL_GRACE_SEC = 120.0`）、準備35秒、終了10秒。映像通話はメディア未着10秒。引数名は順に `idleTimeoutSec`、`overallTimeoutSec`、`overallGraceSec`、`readyTimeoutSec`、`cleanupTimeoutSec`、`mediaTimeoutSec`。`overallGraceSec > 0` の場合、全体上限到達時点で新規マイク送信を止め、進行中の Muse の返答再生完了のみを最大 `overallGraceSec` まで待ってから終了する。 |
+| PCM 入出力 | 24 kHz モノラル PCM16LE。`AndroidMic24kCapture` は `deviceRate` に `24000`（既定）・`48000`・`16000`（`Pcm16To24` 窓付き sinc 変換）を指定でき、API 29+ では `nativeInputRate()` と `captureRateFor(...)` で端末マイクのネイティブレートを選べる。`AndroidPcm24kTrack` は `usage` で `AudioAttributes.USAGE_*`（既定 `USAGE_ASSISTANT`）を選べる。入出力遅延は既定（`null`）で `AudioTimestamp` から自動実測し、固定値で上書きする場合のみ `inputLatencyMs` / `outputLatencyMs`（最大 2000 ms）を渡す。 |
 | ペアリング状態 | `GadgetStateStore.pairingState()` で `GONE` / `VALID` / `INVALID` / `UNCLEAR` / `REJECTED` を区別できる。Muse 側で削除・失効されたペアリングは `reject()` により `rejected.json` へ記録され、再起動後も再接続しない。`LinkSession` の `onUnpaired` で解除通知直後に処理できる。 |
 | マイク | 既定は半二重。ヘッドホン等で全二重を使う場合は `halfDuplex = false`。 `micThreshold` は 0〜32767、0 で無効。閾値を設定した場合、送信した発話の収録時点から400ミリ秒は小声も通す。保留などで送信前に破棄した発話はこの期間を延ばさない。音声の `collectMicStats = true` で `micStats` を参照できる。 |
 | WAV 入力 | `WavAudio` は `data` の長さが `0xffffffff` または `0x7fffffff` の場合、入力の終端まで読み取る。このとき最後のサンプルが1バイトしかない場合や、長さが確定している入力で必要なサンプルが不足する場合、`nextFrame()` が `IllegalArgumentException` を送出する。通話中の読み取りエラーも扱う。 |
@@ -75,4 +75,9 @@ suspend fun talk(store: GadgetStateStore, vmId: String, threadId: String?): Stri
 
 ## Voice silence limits
 
-`CallSilenceTimer { seconds -> ... }` keeps the 7/15/30 second defaults. Use `CallSilenceTimer(CallSilenceConfig(3000, 5000, 10000)) { seconds -> ... }` for initial, normal and question waits in milliseconds. All limits must be positive.
+`CallSilenceTimer { seconds -> ... }` keeps the 7/15/30 second defaults. Use `CallSilenceTimer(CallSilenceConfig(3000, 5000, 10000)) { seconds -> ... }` for initial, normal and question waits in milliseconds. All limits must be positive. The silence timer counts only after Muse's reply audio has finished draining from the playback queue and device buffer (`VoicePlayback.replying`).
+
+## Skills と Wi-Fi 失敗理由コード
+
+- `device.skills` は組み込みコマンドとして登録済みコマンド一覧（`{"v":1,"skills":[...]}`）を即時返却する。未登録コマンドへのエラーコードは `CommandCodes.UNKNOWN_SKILL`（`"unknown_skill"`）、ハンドラー自身のキャンセルは `CommandCodes.FAILED`（`"failed"`）となる。`CommandFailure.code` は `[a-z][a-z0-9_]{0,31}` のみ受け付ける。
+- `ProvisioningMode.CONFIGURE_WIFI` で `WifiSetup.failureReason()` を実装すると、`WifiFailure` の理由コード（`not_found`、`wrong_password`、`unsupported_security`、`no_ip`、`timeout`、`muse_unreachable`）を `wifi_failed` に含めて通知できる。

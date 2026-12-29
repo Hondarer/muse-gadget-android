@@ -220,6 +220,7 @@ class RealtimeVoiceCall(
     micThreshold: Int = 0,
     idleTimeoutSec: Double = 45.0,
     overallTimeoutSec: Double = 300.0,
+    overallGraceSec: Double = 0.0,
     readyTimeoutSec: Double = 35.0,
     cleanupTimeoutSec: Double = 10.0,
     speechTimeoutSec: Double? = null,
@@ -288,6 +289,7 @@ class RealtimeVoiceCall(
     private val admission = CallAdmission(session, threadId, cleanupTimeoutSec, onRemoteCleanupFailed)
     private val idleMs = timeoutMs(idleTimeoutSec)
     private val overallMs = timeoutMs(overallTimeoutSec)
+    private val graceMs = graceTimeoutMs(overallGraceSec)
     private val readyMs = timeoutMs(readyTimeoutSec)
     private val mic = MicInput(micThreshold, collectMicStats, speechTimeoutSec, speechAfterBytes)
     private val turns = VoiceTurns(onEvent)
@@ -295,6 +297,10 @@ class RealtimeVoiceCall(
     private val stop = CompletableDeferred<String>()
     private lateinit var playback: VoicePlayback
     @Volatile private var ended = false
+    @Volatile private var startedAtMs = 0L
+
+    private fun pastOverallLimit(now: Long = monotonicMs()): Boolean =
+        graceMs > 0L && startedAtMs != 0L && now - startedAtMs >= overallMs
 
     val callId get() = admission.id
     override val admissionSent get() = admission.sent
@@ -346,6 +352,7 @@ class RealtimeVoiceCall(
             if (joined == null) throw SocketTimeoutException("Voice worker shutdown timed out")
         }) {
             val started = monotonicMs()
+            startedAtMs = started
             source.wakePreRollBytes?.let(mic::armWake)
             playback = VoicePlayback(sink, halfDuplex, onEvent, inputLatency = { source.inputLatencyMs })
             if (stop.isCompleted) return@runOnce stop.await()
@@ -472,9 +479,10 @@ class RealtimeVoiceCall(
         var eof = false
         while (true) {
             currentCoroutineContext().ensureActive()
-            if (ended) awaitCancellation()
+            if (ended || pastOverallLimit()) awaitCancellation()
             val raw = if (eof) null else source.nextFrame()
             eof = raw == null
+            if (pastOverallLimit()) awaitCancellation()
             val bytes = raw ?: ByteArray(FRAME_BYTES)
             require(bytes.size in 2..FRAME_BYTES && bytes.size % 2 == 0) { "Expected 1-960 PCM16LE samples" }
             val start = position
@@ -503,7 +511,7 @@ class RealtimeVoiceCall(
                     .put("audio", Base64.getEncoder().encodeToString(frame.pcm))
                     .put("send_timestamp_ms", System.currentTimeMillis())) {
                     synchronized(playback) {
-                        if (ended || epoch != playback.epoch || playback.gated) throw Gated()
+                        if (ended || pastOverallLimit() || epoch != playback.epoch || playback.gated) throw Gated()
                         started = monotonicMs()
                     }
                 }
@@ -541,18 +549,23 @@ class RealtimeVoiceCall(
         while (true) {
             val now = monotonicMs()
             val elapsed = now - started
-            if (elapsed >= overallMs) return "overall_timeout"
             if (!ready.isCompleted && elapsed >= readyMs) throw SocketTimeoutException("Voice readiness timed out")
             synchronized(playback) {
                 playback.observe()
+                // Muse's reply counts until all of its audio has played, so silence is counted only after it.
+                val busy = isVoiceReplyBusy(turns, playback)
+                val overallBusy = busy || playback.withinReplySettle()
+                if (overallDue(elapsed, overallMs, overallBusy, graceMs)) return "overall_timeout"
                 if (ready.isCompleted) {
-                    val expired = silenceTimer?.expired(turns.busy || turns.working || playback.held || playback.speaking, now)
+                    val expired = silenceTimer?.expired(busy, now)
                         ?: (!turns.busy && now - playback.lastActivity() >= idleMs)
                     if (expired) return "idle_timeout"
                 }
             }
             if (mic.noSpeech) return "no_speech"
-            delay(minOf(100L, idleMs, overallMs - elapsed, if (ready.isCompleted) Long.MAX_VALUE else readyMs - elapsed))
+            val nextOverallRemaining = if (elapsed < overallMs) overallMs - elapsed
+                else (overallMs + graceMs - elapsed).coerceAtLeast(100L)
+            delay(minOf(100L, idleMs, nextOverallRemaining, if (ready.isCompleted) Long.MAX_VALUE else readyMs - elapsed))
         }
     }
 }
