@@ -18,6 +18,7 @@ internal class VideoInput(threshold: Int) {
         realtime: Boolean,
         gated: () -> Boolean,
         level: (Int, Boolean) -> Unit,
+        onActive: () -> Unit = {},
         send: (ByteArray) -> Unit,
     ): Nothing {
         val activity = SpeechActivity()
@@ -51,6 +52,7 @@ internal class VideoInput(threshold: Int) {
                 pace(silence)
             }
             val frame = mic.prepare(pending.copyOf(), eof = false, now = monotonicMs())
+            if (frame.active) onActive()
             level(frame.rms, activity.update(frame.rms, filled / 4)) // 48 kHz PCM16 to 24 kHz samples
             pace(frame.pcm)
             mic.sent(frame)

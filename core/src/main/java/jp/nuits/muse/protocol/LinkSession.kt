@@ -216,6 +216,10 @@ class LinkSession(
             if (httpCode in intArrayOf(502, 503, 504)) return LinkOutcome.UNREACHABLE
             if (httpCode != 101) return LinkOutcome.CLOSED
             val activeSocket = socket ?: return LinkOutcome.CLOSED
+            if (!isOwned()) {
+                activeSocket.cancel()
+                return LinkOutcome.CLOSED
+            }
 
             // Noise XX 3-message handshake
             val initiator = NoiseXX.Initiator()
@@ -388,6 +392,7 @@ class LinkSession(
             if (registerDevice && sid == controlStreamId) {
                 when (valObj) {
                     is ServiceFrameValue.Response -> {
+                        if (valObj.status == 403) throw RegistrationRejected()
                         if (valObj.status !in 200..299) throw IOException("Control stream HTTP ${valObj.status}")
                         if (valObj.body.isNotEmpty()) handleControlBytes(valObj.body)
                         if (valObj.endBody) throw IOException("Control stream closed by VM")

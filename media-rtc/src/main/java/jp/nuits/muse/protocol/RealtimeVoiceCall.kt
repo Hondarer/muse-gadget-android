@@ -228,6 +228,7 @@ class RealtimeVoiceCall(
     collectMicStats: Boolean = false,
     private val device: String? = null,
     private val timezone: String? = null,
+    private val holdMicDuringReplyTurn: Boolean = false,
     onRemoteCleanupFailed: ((callId: String, bodyBytes: ByteArray) -> Unit)? = null,
     private val onEvent: (VoiceCallEvent) -> Unit = {},
 ) : RealtimeCall {
@@ -293,6 +294,18 @@ class RealtimeVoiceCall(
     private val readyMs = timeoutMs(readyTimeoutSec)
     private val mic = MicInput(micThreshold, collectMicStats, speechTimeoutSec, speechAfterBytes)
     private val turns = VoiceTurns(onEvent)
+    private val inputStopped = VoiceInputStop()
+    val isInputStopped get() = inputStopped.stopped
+
+    /** Permanently stop microphone input for this call. Output and control traffic continue. */
+    fun stopInput() { inputStopped.stop() }
+
+    /** Register before starting the call. */
+    fun setTurnListener(listener: VoiceTurnListener?) {
+        check(!::playback.isInitialized)
+        turns.listener = listener
+    }
+
     private val ready = CompletableDeferred<Unit>()
     private val stop = CompletableDeferred<String>()
     private lateinit var playback: VoicePlayback
@@ -327,6 +340,7 @@ class RealtimeVoiceCall(
         val failure: Throwable?
         synchronized(playback) {
             response = playback.response
+            turns.input(null)
             failure = runCatching { playback.interrupt() }.exceptionOrNull()
         }
         try {
@@ -354,7 +368,14 @@ class RealtimeVoiceCall(
             val started = monotonicMs()
             startedAtMs = started
             source.wakePreRollBytes?.let(mic::armWake)
-            playback = VoicePlayback(sink, halfDuplex, onEvent, inputLatency = { source.inputLatencyMs })
+            playback = VoicePlayback(
+                sink,
+                halfDuplex,
+                onEvent,
+                inputLatency = { source.inputLatencyMs },
+                holdReplyTurn = holdMicDuringReplyTurn,
+                replyDone = { turns.isReplyDone },
+            )
             if (stop.isCompleted) return@runOnce stop.await()
             // A suspended capture finalizer cannot delay explicit end-call past the join bound.
             val owner = SupervisorJob()
@@ -408,11 +429,16 @@ class RealtimeVoiceCall(
         if (!ready.isCompleted) throw IOException("Voice stream ended before readiness")
         ended = true
         playback.drain()
+        notifyCompletion()
         return result
     }
 
     private fun handle(event: JSONObject): Boolean {
         val kind = event.opt("type") as? String ?: throw IOException("Voice event has no type")
+        if (kind == "hatch.voice.input_suppressed") {
+            turns.suppress(ReplyGate.identifier(event.opt("item_id")))
+        }
+        if (isInputStopped && kind == "input_audio_buffer.speech_started") return true
         when (kind) {
             "error" -> {
                 val error = requireNotNull(event.optJSONObject("error")) { "Invalid voice error event" }
@@ -462,7 +488,9 @@ class RealtimeVoiceCall(
                 if (text != null) playback.words(VoiceCallEvent.TranscriptDone(turns.latestResponseId, text), text)
             }
         }
+        val previous = playback.callerItem
         playback.event(event)
+        if (turns.listener != null && previous != playback.callerItem) turns.input(playback.callerItem)
         val pcm = extractAudioFromEvent(event)
         if (pcm != null && pcm.isNotEmpty()) playback.audio(event, pcm, ready.isCompleted, turns.latestResponseId)
         return true
@@ -479,10 +507,20 @@ class RealtimeVoiceCall(
         var eof = false
         while (true) {
             currentCoroutineContext().ensureActive()
-            if (ended || pastOverallLimit()) awaitCancellation()
-            val raw = if (eof) null else source.nextFrame()
+            if (ended || isInputStopped) awaitCancellation()
+            if (pastOverallLimit() && (!realtime || eof)) awaitCancellation()
+            val raw = if (eof) null else inputStopped.read(source)
+            if (isInputStopped) awaitCancellation()
             eof = raw == null
-            if (pastOverallLimit()) awaitCancellation()
+            if (pastOverallLimit()) {
+                if (realtime && !eof) {
+                    activity.reset()
+                    onEvent(VoiceCallEvent.AudioLevel(0, synchronized(playback) { playback.speaking }))
+                    yield()
+                    continue
+                }
+                awaitCancellation()
+            }
             val bytes = raw ?: ByteArray(FRAME_BYTES)
             require(bytes.size in 2..FRAME_BYTES && bytes.size % 2 == 0) { "Expected 1-960 PCM16LE samples" }
             val start = position
@@ -511,7 +549,7 @@ class RealtimeVoiceCall(
                     .put("audio", Base64.getEncoder().encodeToString(frame.pcm))
                     .put("send_timestamp_ms", System.currentTimeMillis())) {
                     synchronized(playback) {
-                        if (ended || pastOverallLimit() || epoch != playback.epoch || playback.gated) throw Gated()
+                        if (isInputStopped || ended || pastOverallLimit() || epoch != playback.epoch || playback.gated) throw Gated()
                         started = monotonicMs()
                     }
                 }
@@ -545,26 +583,37 @@ class RealtimeVoiceCall(
         }
     }
 
+    private fun notifyCompletion() {
+        if (turns.listener == null || stop.isCompleted) return
+        val completed = synchronized(playback) { turns.completedIfDrained(playback.drained()) }
+        if (completed != null && !stop.isCompleted) turns.listener?.onPlaybackCompleted(completed)
+    }
+
     private suspend fun watchdog(started: Long): String {
         while (true) {
             val now = monotonicMs()
             val elapsed = now - started
-            if (!ready.isCompleted && elapsed >= readyMs) throw SocketTimeoutException("Voice readiness timed out")
             synchronized(playback) {
                 playback.observe()
                 // Muse's reply counts until all of its audio has played, so silence is counted only after it.
                 val busy = isVoiceReplyBusy(turns, playback)
                 val overallBusy = busy || playback.withinReplySettle()
                 if (overallDue(elapsed, overallMs, overallBusy, graceMs)) return "overall_timeout"
-                if (ready.isCompleted) {
+            }
+            if (!ready.isCompleted && elapsed >= readyMs) throw SocketTimeoutException("Voice readiness timed out")
+            synchronized(playback) {
+                if (ready.isCompleted && !isInputStopped) {
+                    val busy = isVoiceReplyBusy(turns, playback)
                     val expired = silenceTimer?.expired(busy, now)
                         ?: (!turns.busy && now - playback.lastActivity() >= idleMs)
                     if (expired) return "idle_timeout"
                 }
             }
-            if (mic.noSpeech) return "no_speech"
+            notifyCompletion()
+            if (!isInputStopped && mic.noSpeech) return "no_speech"
             val nextOverallRemaining = if (elapsed < overallMs) overallMs - elapsed
-                else (overallMs + graceMs - elapsed).coerceAtLeast(100L)
+                else if (graceMs > 0L) (overallMs + graceMs - elapsed).coerceAtLeast(100L)
+                else 100L
             delay(minOf(100L, idleMs, nextOverallRemaining, if (ready.isCompleted) Long.MAX_VALUE else readyMs - elapsed))
         }
     }

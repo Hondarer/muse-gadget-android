@@ -75,9 +75,14 @@ suspend fun talk(store: GadgetStateStore, vmId: String, threadId: String?): Stri
 
 ## Voice silence limits
 
-`CallSilenceTimer { seconds -> ... }` keeps the 7/15/30 second defaults. Use `CallSilenceTimer(CallSilenceConfig(3000, 5000, 10000)) { seconds -> ... }` for initial, normal and question waits in milliseconds. All limits must be positive. The silence timer counts only after Muse's reply audio has finished draining from the playback queue and device buffer (`VoicePlayback.replying`).
+`CallSilenceTimer { seconds -> ... }` keeps the 7/15/30 second defaults. Use `CallSilenceTimer(CallSilenceConfig(3000, 5000, 10000)) { seconds -> ... }` for initial, normal and question waits in milliseconds, and pass `isBusy = { ... }` (`CallSilenceTimer(isBusy = ...) { ... }` or `CallSilenceTimer(config, isBusy) { ... }`) to pause the silence countdown while auxiliary device audio such as `sound.play` is playing. All limits must be positive. The silence timer counts only after Muse's reply audio has finished draining from the playback queue and device buffer (`VoicePlayback.replying`).
 
 ## Skills と Wi-Fi 失敗理由コード
 
 - `device.skills` は組み込みコマンドとして登録済みコマンド一覧（`{"v":1,"skills":[...]}`）を即時返却する。未登録コマンドへのエラーコードは `CommandCodes.UNKNOWN_SKILL`（`"unknown_skill"`）、ハンドラー自身のキャンセルは `CommandCodes.FAILED`（`"failed"`）となる。`CommandFailure.code` は `[a-z][a-z0-9_]{0,31}` のみ受け付ける。
 - `ProvisioningMode.CONFIGURE_WIFI` で `WifiSetup.failureReason()` を実装すると、`WifiFailure` の理由コード（`not_found`、`wrong_password`、`unsupported_security`、`no_ip`、`timeout`、`muse_unreachable`）を `wifi_failed` に含めて通知できる。
+
+## 音声ターン制御と返答ポーズ中の半二重保持
+
+- `RealtimeVoiceCall` の開始前に `setTurnListener(VoiceTurnListener)` を登録すると、有効な発話が受理された時点で `onInputCommitted(VoiceTurn)`、対象ターンの処理と可聴音声の再生が完了した時点で `onPlaybackCompleted(VoiceTurn)` を受け取れる。`stopInput()` は通話接続と音声出力を維持したまま以降の音声入力取得・送信を停止する（録音デバイスの解放は呼び出し側で行う）。
+- `RealtimeVoiceCall(..., holdMicDuringReplyTurn = true)` を指定すると、返答開始から終了まで文間の短い無音ポーズ中も半二重マイクゲートと `speaking` 状態を保持する（終了通知欠落時は 3 秒静穏で自動解除し、全二重や `bargeIn()` 割り込みは維持する）。

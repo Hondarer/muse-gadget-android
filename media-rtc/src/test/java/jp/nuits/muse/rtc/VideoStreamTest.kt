@@ -166,6 +166,51 @@ class VideoStreamTest {
         }
     }
 
+    @Test fun h264TimestampChangeDiscardsUnfinishedUnitsAndIgnoresPadding() {
+        fun pkt(seq: Int, ts: Long, marker: Boolean, payload: ByteArray) =
+            RtpPacket(127, marker, seq, ts, 1, payload)
+
+        // 1. Unfinished Single NAL followed by IDR at a new timestamp -> emits only the new IDR.
+        run {
+            val dep = H264Depacketizer()
+            assertNull(dep.push(pkt(1, 100, false, byteArrayOf(0x41, 1))))
+            val out = dep.push(pkt(2, 200, true, byteArrayOf(0x65, 9)))
+            assertArrayEquals(RtpCodec.START_CODE + byteArrayOf(0x65, 9), out)
+        }
+        // 2. Unfinished FU-A followed by IDR at a new timestamp -> emits the new IDR cleanly.
+        run {
+            val dep = H264Depacketizer()
+            assertNull(dep.push(pkt(1, 100, false, byteArrayOf(0x7C, 0x85.toByte(), 1))))
+            val out = dep.push(pkt(2, 200, true, byteArrayOf(0x65, 7)))
+            assertArrayEquals(RtpCodec.START_CODE + byteArrayOf(0x65, 7), out)
+        }
+        // 3. FU-A start and FU-A end across different timestamps must never be merged.
+        run {
+            val dep = H264Depacketizer()
+            assertNull(dep.push(pkt(10, 100, false, byteArrayOf(0x7C, 0x85.toByte(), 0xAA.toByte()))))
+            assertNull(dep.push(pkt(11, 200, true, byteArrayOf(0x7C, 0x45, 0xBB.toByte()))))
+            assertTrue(dep.needsKeyframe)
+        }
+        // 4. Unfinished P-frame followed by P-frame at a new timestamp -> discarded and awaits keyframe;
+        //    same-timestamp SPS + IDR stays in one access unit; empty padding between frames is ignored.
+        run {
+            val dep = H264Depacketizer()
+            assertNotNull(dep.push(pkt(1, 10, true, byteArrayOf(0x65, 1))))
+            assertNull(dep.push(pkt(2, 15, false, byteArrayOf()))) // padding-only packet
+            assertNotNull(dep.push(pkt(3, 20, true, byteArrayOf(0x41, 2))))
+            assertNull(dep.push(pkt(4, 30, false, byteArrayOf(0x41, 3))))
+            assertNull(dep.push(pkt(5, 40, true, byteArrayOf(0x41, 4))))
+            assertTrue(dep.needsKeyframe)
+            assertNull(dep.push(pkt(6, 50, false, byteArrayOf(0x67, 0x42, 0x00, 0x1E))))
+            val recovered = dep.push(pkt(7, 50, true, byteArrayOf(0x65, 5)))
+            assertArrayEquals(
+                RtpCodec.START_CODE + byteArrayOf(0x67, 0x42, 0x00, 0x1E) +
+                    RtpCodec.START_CODE + byteArrayOf(0x65, 5),
+                recovered,
+            )
+        }
+    }
+
     @Test fun mediaDnsFallbackUsesAdvertisedAddressesAndFailsWithoutThem() = runBlocking {
         val offer = RtcJoin.buildJoin(threadId = null, edgeHost = "unreachable.invalid", edgePort = 9, vipType = 1, video = true)
         val noIpAnswer = JoinAnswer(serverUfrag = "srv-u", status = 0, ipv4 = "", ipv6 = "")

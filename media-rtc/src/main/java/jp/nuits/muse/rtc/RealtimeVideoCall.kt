@@ -160,10 +160,14 @@ class RealtimeVideoCall(
                         level = { rms, speech ->
                             val pastLimit = graceMs > 0L && monotonicMs() - started >= overallMs
                             if (speech && !pastLimit) {
-                                activityMs = monotonicMs()
                                 silenceTimer?.speech()
                             }
                             onEvent(VideoCallEvent.AudioLevel(if (pastLimit) 0 else rms, false))
+                        },
+                        onActive = {
+                            if (graceMs <= 0L || monotonicMs() - started < overallMs) {
+                                activityMs = monotonicMs()
+                            }
                         },
                     ) { pcm ->
                         checkOwner()
@@ -273,7 +277,7 @@ class RealtimeVideoCall(
             checkOwner()
             val now = monotonicMs()
             if (rtc.lost.isCompleted || now - rtc.lastMediaMs.get() > mediaMs) return "media_lost"
-            val playing = now < playingUntilMs || synchronized(playbackLock) { playbackQueue.isNotEmpty() }
+            val playing = now < playingUntilMs || synchronized(playbackLock) { playbackQueue.any { it.second } }
             val overallBusy = playing || (speechEndMs > 0L && now < speechEndMs + OVERALL_REPLY_SETTLE_MS)
             if (overallDue(now - started, overallMs, overallBusy, graceMs)) return "overall_timeout"
             if (silenceTimer?.expired(playing, now) ?: (!playing && now - activityMs >= idleMs)) return "idle_timeout"

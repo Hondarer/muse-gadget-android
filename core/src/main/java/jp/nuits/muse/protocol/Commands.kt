@@ -122,6 +122,7 @@ private fun failure(code: String, message: String, payload: JSONObject? = null) 
         .put("payload", payload)
 
 internal const val MAX_CONTROL_BYTES = 256 * 1024
+internal const val MAX_REPLY_BYTES = 96 * 1024
 
 /** Reuse across connections so handlers still running count toward the four slots. */
 class CommandSlots {
@@ -146,7 +147,7 @@ internal class CommandDispatcher(
         require(size <= MAX_CONTROL_BYTES) { "device metadata too large" }
         val specs = registration.getJSONObject("params").getJSONObject("commands_v2")
         val skipped = mutableSetOf<String>()
-        for (command in commands) {
+        for (command in commands.sortedBy { it.name }) {
             val spec = command.spec()
             // commands_v2 already contains device.health. Add a comma, quoted ASCII name and colon.
             val added = command.name.length + 4 + spec.toString().encodeToByteArray().size
@@ -161,10 +162,23 @@ internal class CommandDispatcher(
         omitted = skipped
     }
 
-    /** The skills document for `device.skills`: every command this registration carries. */
-    private val skills = JSONObject().put("v", 1).put("skills", JSONArray().apply {
-        for (command in accepted.values) put(command.skill())
-    })
+    private fun buildSkillsPayload(id: String): JSONObject {
+        val dummyEnvelope = JSONObject()
+            .put("id", id)
+            .put("method", "link.result")
+            .put("ok", true)
+            .put("payload", JSONObject().put("v", 1).put("skills", JSONArray()))
+        var bytes = ControlFraming.encodedSize(dummyEnvelope)
+        val arr = JSONArray()
+        for (command in accepted.values) {
+            val skill = command.skill()
+            val added = (if (arr.length() > 0) 1 else 0) + skill.toString().encodeToByteArray().size
+            if (bytes + added > MAX_REPLY_BYTES) continue
+            bytes += added
+            arr.put(skill)
+        }
+        return JSONObject().put("v", 1).put("skills", arr)
+    }
 
     private companion object {
         val BUILT_IN = setOf("device.health", "device.guide", "device.skills")
@@ -198,7 +212,7 @@ internal class CommandDispatcher(
         val result = when {
             params !is JSONObject -> failure(CommandCodes.INVALID_PARAMS, "params must be an object")
             name == "device.guide" && device.guide != null -> JSONObject().put("ok", true).put("payload", device.guidePayload())
-            name == "device.skills" -> JSONObject().put("ok", true).put("payload", skills)
+            name == "device.skills" -> JSONObject().put("ok", true).put("payload", buildSkillsPayload(id))
             else -> slots.permits.withPermit {
                 currentCoroutineContext().ensureActive()
                 if (!owned()) return null
@@ -212,8 +226,8 @@ internal class CommandDispatcher(
         // Measure the actual wire JSON, including escapes and UTF-8 expansion.
         val reply = envelope(result)
         val size = runCatching { ControlFraming.encodedSize(reply) }.getOrNull()
-        if (size != null && size <= 96 * 1024) return reply
+        if (size != null && size <= MAX_REPLY_BYTES) return reply
         val error = envelope(failure(CommandCodes.FAILED, "command output too large or invalid"))
-        return error.takeIf { ControlFraming.encodedSize(it) <= MAX_CONTROL_BYTES }
+        return error.takeIf { ControlFraming.encodedSize(it) <= MAX_REPLY_BYTES }
     }
 }
