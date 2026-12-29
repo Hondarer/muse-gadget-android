@@ -8,23 +8,24 @@ import kotlin.math.round
 import kotlin.math.sin
 
 /**
- * Streaming 16 kHz to 24 kHz PCM16LE resampler (up by 3, windowed-sinc low pass at 7.6 kHz, down by
+ * Streaming 16 kHz to 24 kHz PCM16LE resampler (up by 3, windowed-sinc low pass at 7.72 kHz, down by
  * 2). For a microphone that only runs at 16 kHz: Android's capture path resamples by linear
- * interpolation, which costs a wake word detector part of its score. The output lags the input by
- * 1.5 ms and is exactly 1.5 times as long, for any input of whole sample pairs.
+ * interpolation, which costs a wake word detector part of its score. Preserves speech and sibilants
+ * up to the 7.5 kHz wake-word filterbank limit while suppressing 16 kHz imaging above 8 kHz. The
+ * output lags the input by 3.0 ms and is exactly 1.5 times as long, for any input of whole sample pairs.
  */
 class Pcm16To24 {
     companion object {
-        private const val HALF = 72
-        private const val HISTORY = 64
+        private const val HALF = 144
+        private const val HISTORY = 128
         /** The 48 kHz prototype filter, scaled for the gain of 3 the zero stuffing takes away. */
         internal val TAPS: DoubleArray = run {
             val count = 2 * HALF + 1
-            val fc = 7_600.0 / 48_000.0
+            val fc = 7_720.0 / 48_000.0
             val raw = DoubleArray(count) { i ->
                 val m = (i - HALF).toDouble()
                 val sinc = if (m == 0.0) 2 * fc else sin(2 * PI * fc * m) / (PI * m)
-                val w = 0.42 - 0.5 * cos(2 * PI * i / (count - 1)) + 0.08 * cos(4 * PI * i / (count - 1))
+                val w = 0.5 - 0.5 * cos(2 * PI * i / (count - 1))
                 sinc * w
             }
             val sum = raw.sum()

@@ -61,7 +61,8 @@ FEATURES = [
      "verify_wav wavReadChecksDeclaredLength wavReadUnknownLength wavReadLargeDeclaredLengthIsNotPlaceholder wavReadNonseekableInput "
      "micThresholdIsCheckedBeforeCapture discardedSpeechDoesNotOpenOrExtendTheMicTail "
      "microphoneStatsAndFalseWakeIgnorePrerollAndEof impulseMatchesVoiceAudioAcrossOddBoundaries "
-     "removesDcOffsetWithoutStartupSpikeAndAmplifiesQuietSpeechBand"),
+     "removesDcOffsetWithoutStartupSpikeAndAmplifiesQuietSpeechBand "
+     "autoGainBoostsQuietFarFieldSpeechWhileKeepingIdleNoiseBelowActivityGate"),
     ("rtc video_call voice_video",
      "rtc_media_dns rtc_rtp rtc_srtp video_call",
      "RealtimeVideoCall RtcMediaSession RtcJoin AndroidH264SurfaceDecoder VideoStream VideoOutputs VideoInput",

@@ -2,22 +2,33 @@ package jp.nuits.muse.audio
 
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.log10
 import kotlin.math.pow
 import kotlin.math.round
+import kotlin.math.sqrt
 import kotlin.math.tanh
 
 /**
  * Streaming microphone PCM16LE conditioner: an optional first-order high-pass filter (default 80 Hz,
- * matching the official firmware's DC and low-frequency rumble filter) followed by software gain in
- * dB and a C1-continuous soft-knee limiter above [SOFT_KNEE_AMPLITUDE] when amplifying.
+ * matching the official firmware's DC and low-frequency rumble filter), optional noise-floor-guarded
+ * slow automatic preamp gain ([autoGain]) for quiet far-field microphones, manual software gain in dB
+ * ([gainDb]), and a C1-continuous soft-knee limiter above [SOFT_KNEE_AMPLITUDE] when amplifying.
  *
- * Filtering runs on the unscaled input before applying [gainDb], so changing [gainDb] live during
- * capture or wake-word tuning introduces no DC step click.
+ * When [autoGain] is enabled, stationary background noise is tracked over 20 ms windows (ignoring
+ * digital silence from hardware mic mute and resisting upward drift during speech bursts) and boosted
+ * at most up to [TARGET_NOISE_CEILING_RMS] (strictly below the 120 RMS speech-activity gate and 300 RMS
+ * wake-call speech gate) and at most by [maxAutoGainDb]. Loud close-talk peaks above
+ * [SOFT_KNEE_AMPLITUDE] duck the automatic gain immediately without hard clipping.
+ *
+ * Filtering runs on the unscaled input before applying gain, so changing [gainDb] live during capture
+ * or wake-word tuning introduces no DC step click.
  */
 class MicPcmConditioner(
     val sampleRateHz: Int,
     val highPassHz: Double = DEFAULT_HIGH_PASS_HZ,
     gainDb: Double = 0.0,
+    val autoGain: Boolean = false,
+    val maxAutoGainDb: Double = DEFAULT_MAX_AUTO_GAIN_DB,
 ) {
     companion object {
         const val DEFAULT_HIGH_PASS_HZ = 80.0
@@ -25,6 +36,15 @@ class MicPcmConditioner(
         const val MAX_HIGH_PASS_HZ = 400.0
         const val MIN_GAIN_DB = -24.0
         const val MAX_GAIN_DB = 30.0
+        const val DEFAULT_MAX_AUTO_GAIN_DB = 15.0
+        const val MAX_AUTO_GAIN_LIMIT_DB = 24.0
+        internal const val TARGET_NOISE_CEILING_RMS = 95.0
+        private const val DIGITAL_SILENCE_RMS = 0.5
+        private const val SPEECH_GATE_RATIO = 2.5
+        private const val NOISE_DOWN_ALPHA = 0.18
+        private const val NOISE_UP_AMBIENT_FACTOR = 1.006 // ~1.3 dB/s on steady ambient rise
+        private const val NOISE_UP_SPEECH_FACTOR = 1.0006 // ~0.26 dB/s hold independent of speech amplitude
+        private const val AUTO_RECOVERY_TAU_SEC = 0.12
         private const val SOFT_KNEE_AMPLITUDE = 26214.0 // ~80% full scale (-1.94 dBFS)
         private const val SOFT_HEADROOM = 32767.0 - SOFT_KNEE_AMPLITUDE
 
@@ -46,6 +66,9 @@ class MicPcmConditioner(
         ) {
             "High-pass cutoff must be 0.0 (disabled) or in $MIN_HIGH_PASS_HZ..$MAX_HIGH_PASS_HZ Hz below Nyquist"
         }
+        require(maxAutoGainDb.isFinite() && maxAutoGainDb in 0.0..MAX_AUTO_GAIN_LIMIT_DB) {
+            "Max auto gain must be between 0.0 and $MAX_AUTO_GAIN_LIMIT_DB dB"
+        }
     }
 
     private val hpfAlpha: Double = if (highPassHz == 0.0) {
@@ -54,13 +77,25 @@ class MicPcmConditioner(
         1.0 / (1.0 + 2.0 * PI * highPassHz / sampleRateHz.toDouble())
     }
 
+    private val maxAutoScale: Double = if (!autoGain || maxAutoGainDb == 0.0) {
+        1.0
+    } else {
+        10.0.pow(maxAutoGainDb / 20.0)
+    }
+    private val useAutoGain: Boolean = autoGain && maxAutoScale > 1.0
+    private val windowSamples: Int = maxOf(1, sampleRateHz / 50) // 20 ms analysis window
+    private val autoSmoothPerSample: Double = (1.0 / (AUTO_RECOVERY_TAU_SEC * sampleRateHz)).coerceIn(1e-5, 0.25)
+
     @Volatile
     private var currentGainDb: Double = 0.0
 
     @Volatile
     private var gainScale: Double = 1.0
 
-    /** Software gain in dB ([MIN_GAIN_DB]..[MAX_GAIN_DB]). Can be updated while streaming. */
+    @Volatile
+    private var publishedAutoScale: Double = 1.0
+
+    /** Manual software gain in dB ([MIN_GAIN_DB]..[MAX_GAIN_DB]). Can be updated while streaming. */
     var gainDb: Double
         get() = currentGainDb
         set(value) {
@@ -69,20 +104,42 @@ class MicPcmConditioner(
             gainScale = scale
         }
 
+    /** Total currently applied gain in dB (manual [gainDb] plus live [autoGain] boost). */
+    val appliedGainDb: Double
+        get() = currentGainDb + if (useAutoGain) 20.0 * log10(publishedAutoScale) else 0.0
+
     private var initialized = false
     private var x1 = 0.0
     private var y1 = 0.0
+
+    private var noiseInitialized = false
+    private var noiseFloorRms = 0.0
+    private var targetAutoScale = 1.0
+    private var liveAutoScale = 1.0
+    private var winCount = 0
+    private var winSumSq = 0.0
+    private var winTransitions = 0
+    private var lastRawSample = 0.0
 
     init {
         this.gainDb = gainDb
     }
 
-    /** Clears the high-pass filter history while preserving [gainDb]. */
+    /** Clears high-pass filter and auto-gain history while preserving manual [gainDb]. */
     @Synchronized
     fun reset() {
         initialized = false
         x1 = 0.0
         y1 = 0.0
+        noiseInitialized = false
+        noiseFloorRms = 0.0
+        targetAutoScale = 1.0
+        liveAutoScale = 1.0
+        publishedAutoScale = 1.0
+        winCount = 0
+        winSumSq = 0.0
+        winTransitions = 0
+        lastRawSample = 0.0
     }
 
     /** Returns a conditioned copy of [pcmLe] (signed 16-bit little-endian mono PCM). */
@@ -98,13 +155,19 @@ class MicPcmConditioner(
         require(length in 0..pcmLe.size && length % 2 == 0) { "Expected whole PCM16LE samples" }
         if (length == 0) return
         val scale = gainScale
-        if (hpfAlpha == 0.0 && scale == 1.0) return
+        if (hpfAlpha == 0.0 && scale == 1.0 && !useAutoGain) return
 
         val useHpf = hpfAlpha > 0.0
-        val softLimit = scale > 1.0
         var prevX = x1
         var prevY = y1
         var init = initialized
+        var autoScale = liveAutoScale
+        var desiredAuto = targetAutoScale
+        var wCount = winCount
+        var wSumSq = winSumSq
+        var wTrans = winTransitions
+        var prevRaw = lastRawSample
+        val minActiveTransitions = maxOf(1, windowSamples / 16)
 
         var idx = 0
         while (idx < length) {
@@ -126,8 +189,46 @@ class MicPcmConditioner(
                 y
             }
 
-            val scaled = filtered * scale
-            val outSample = if (softLimit && abs(scaled) > SOFT_KNEE_AMPLITUDE) {
+            if (useAutoGain) {
+                if (sample != prevRaw) {
+                    wTrans++
+                    prevRaw = sample
+                }
+                autoScale += autoSmoothPerSample * (desiredAuto - autoScale)
+                val absManual = abs(filtered) * scale
+                if (absManual * autoScale > SOFT_KNEE_AMPLITUDE) {
+                    autoScale = maxOf(1.0, SOFT_KNEE_AMPLITUDE / absManual)
+                }
+                wSumSq += filtered * filtered
+                if (++wCount >= windowSamples) {
+                    val rms = sqrt(wSumSq / wCount)
+                    val active = wTrans >= minActiveTransitions
+                    wCount = 0
+                    wSumSq = 0.0
+                    wTrans = 0
+                    if (active && rms >= DIGITAL_SILENCE_RMS) {
+                        if (!noiseInitialized) {
+                            noiseInitialized = true
+                            noiseFloorRms = minOf(rms, TARGET_NOISE_CEILING_RMS)
+                        } else if (rms < noiseFloorRms) {
+                            noiseFloorRms += NOISE_DOWN_ALPHA * (rms - noiseFloorRms)
+                        } else {
+                            val upFactor = if (rms <= noiseFloorRms * SPEECH_GATE_RATIO) {
+                                NOISE_UP_AMBIENT_FACTOR
+                            } else {
+                                NOISE_UP_SPEECH_FACTOR
+                            }
+                            noiseFloorRms = minOf(rms, noiseFloorRms * upFactor)
+                        }
+                        val effectiveNoise = maxOf(noiseFloorRms * scale, 1e-6)
+                        desiredAuto = (TARGET_NOISE_CEILING_RMS / effectiveNoise).coerceIn(1.0, maxAutoScale)
+                    }
+                }
+            }
+
+            val effectiveScale = if (useAutoGain) scale * autoScale else scale
+            val scaled = filtered * effectiveScale
+            val outSample = if (effectiveScale > 1.0 && abs(scaled) > SOFT_KNEE_AMPLITUDE) {
                 val excess = abs(scaled) - SOFT_KNEE_AMPLITUDE
                 val limited = SOFT_KNEE_AMPLITUDE + SOFT_HEADROOM * tanh(excess / SOFT_HEADROOM)
                 val signed = if (scaled < 0.0) -limited else limited
@@ -145,6 +246,15 @@ class MicPcmConditioner(
             initialized = init
             x1 = prevX
             y1 = prevY
+        }
+        if (useAutoGain) {
+            liveAutoScale = autoScale
+            targetAutoScale = desiredAuto
+            publishedAutoScale = autoScale
+            winCount = wCount
+            winSumSq = wSumSq
+            winTransitions = wTrans
+            lastRawSample = prevRaw
         }
     }
 }

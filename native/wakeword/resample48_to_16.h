@@ -2,9 +2,10 @@
 
 /*
  * Streaming 48 to 16 kHz (3:1) FIR decimator for the wake-word tap:
- * 125-tap Hann-windowed sinc low-pass at 7.2 kHz (matching the 2.583 ms span
- * and 7.2 kHz cutoff of upstream's 63-tap 24 to 16 kHz ww_resample.c without
- * cascading through an intermediate 24 kHz filter). Chunk-boundary independent.
+ * 381-tap (3.96 ms) Hann-windowed sinc low-pass at 7.68 kHz, matching
+ * resample24_to_16.h so sibilants up to the 7.5 kHz microfrontend band edge
+ * pass cleanly while >= 8.0 kHz energy is attenuated below -44 dB.
+ * Chunk-boundary independent.
  */
 
 #include <math.h>
@@ -17,7 +18,7 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-#define WW_RESAMPLE48_TAPS 125
+#define WW_RESAMPLE48_TAPS 381
 
 typedef struct muse_ww_resampler48 {
     double taps[WW_RESAMPLE48_TAPS];
@@ -37,10 +38,11 @@ static inline muse_ww_resampler48_t *muse_ww_resampler48_create(void) {
     muse_ww_resampler48_t *r = (muse_ww_resampler48_t *)calloc(1, sizeof(*r));
     if (r == NULL) return NULL;
     const int center = (WW_RESAMPLE48_TAPS - 1) / 2;
+    const double fc_norm = 7680.0 / 24000.0; /* 0.32 of 24 kHz Nyquist */
     double total = 0.0;
     for (int k = 0; k < WW_RESAMPLE48_TAPS; k++) {
         const double offset = (double)(k - center);
-        const double sinc = offset == 0.0 ? 0.3 : sin(M_PI * 0.3 * offset) / (M_PI * offset);
+        const double sinc = offset == 0.0 ? fc_norm : sin(M_PI * fc_norm * offset) / (M_PI * offset);
         const double win = 0.5 - 0.5 * cos(2.0 * M_PI * (double)k / (double)(WW_RESAMPLE48_TAPS - 1));
         r->taps[k] = sinc * win;
         total += r->taps[k];

@@ -131,6 +131,98 @@ class MicPcmConditionerTest {
         assertThrows(IllegalArgumentException::class.java) { MicPcmConditioner(16000, highPassHz = 500.0) }
         assertThrows(IllegalArgumentException::class.java) { MicPcmConditioner(16000, gainDb = 40.0) }
         assertThrows(IllegalArgumentException::class.java) { MicPcmConditioner(16000, gainDb = Double.NaN) }
+        assertThrows(IllegalArgumentException::class.java) { MicPcmConditioner(16000, autoGain = true, maxAutoGainDb = -1.0) }
+        assertThrows(IllegalArgumentException::class.java) { MicPcmConditioner(16000, autoGain = true, maxAutoGainDb = 30.0) }
         assertThrows(IllegalArgumentException::class.java) { cond.process(byteArrayOf(0)) }
+    }
+
+    private fun rmsOf(samples: ShortArray, from: Int = 0, to: Int = samples.size): Double {
+        var sumSq = 0.0
+        for (i in from until to) {
+            val v = samples[i].toDouble()
+            sumSq += v * v
+        }
+        return sqrt(sumSq / (to - from))
+    }
+
+    @Test fun autoGainBoostsQuietFarFieldSpeechWhileKeepingIdleNoiseBelowActivityGate() {
+        val rate = 16000
+        // Echo Show 5 profile: 0.6 s of idle room noise (~24 RMS, peak ~34) + DC offset,
+        // followed by 1.2 s of quiet far-field speech (~180 RMS, peak ~255).
+        val idleSamples = 9600
+        val speechSamples = 19200
+        val raw = ShortArray(idleSamples + speechSamples) { i ->
+            val dc = -600.0
+            val idle = 34.0 * sin(2.0 * PI * 420.0 * i / rate)
+            val speech = if (i >= idleSamples) 255.0 * sin(2.0 * PI * 1100.0 * i / rate) else 0.0
+            (dc + idle + speech).roundToInt().coerceIn(-32768, 32767).toShort()
+        }
+        val input = encode(raw)
+
+        val auto = MicPcmConditioner(sampleRateHz = rate, highPassHz = 80.0, autoGain = true)
+        val out = decode(auto.process(input))
+
+        // Settled idle noise stays strictly below SpeechActivity's 120 RMS threshold (target ceiling ~95 RMS).
+        val boostedIdleRms = rmsOf(out, from = 4800, to = idleSamples)
+        assertTrue("boosted idle RMS ($boostedIdleRms) should settle in 75..105 (< 120 gate)", boostedIdleRms in 75.0..105.0)
+
+        // Quiet speech (~180 raw RMS) is lifted > 3.4x into > 620 RMS without pumping down across the 1.2 s phrase.
+        val earlySpeechRms = rmsOf(out, from = idleSamples + 800, to = idleSamples + 4800)
+        val lateSpeechRms = rmsOf(out, from = idleSamples + speechSamples - 4000, to = idleSamples + speechSamples)
+        assertTrue("early speech RMS ($earlySpeechRms) should exceed 620", earlySpeechRms > 620.0)
+        assertTrue("late speech RMS ($lateSpeechRms) should stay steady within 10% of early ($earlySpeechRms)",
+            abs(lateSpeechRms - earlySpeechRms) < earlySpeechRms * 0.10)
+        assertTrue("appliedGainDb (${auto.appliedGainDb}) should reflect ~11-12 dB auto boost",
+            auto.appliedGainDb in 10.5..13.0)
+
+        // Chunk-boundary invariance across arbitrary read sizes.
+        val chunked = MicPcmConditioner(sampleRateHz = rate, highPassHz = 80.0, autoGain = true)
+        var off = 0
+        var joined = ByteArray(0)
+        val steps = intArrayOf(4, 30, 640, 1280, 1920)
+        var s = 0
+        while (off < input.size) {
+            val len = minOf(steps[s % steps.size], input.size - off)
+            joined += chunked.process(input.copyOfRange(off, off + len))
+            off += len
+            s++
+        }
+        assertArrayEquals(encode(out), joined)
+    }
+
+    @Test fun autoGainStaysUnityOnHotMicDucksLoudCloseSpeechAndPreservesHardwareMuteZeros() {
+        val rate = 16000
+        // 1. Hot mic whose idle noise is already ~140 RMS (> 95 ceiling) stays at 0 dB auto boost.
+        val hotIdle = sineWithDc(rate = rate, count = 8000, hz = 500.0, amp = 198.0)
+        val hotCond = MicPcmConditioner(sampleRateHz = rate, highPassHz = 80.0, autoGain = true)
+        hotCond.process(hotIdle)
+        assertEquals(0.0, hotCond.appliedGainDb, 0.05)
+
+        // 2. Quiet-floor mic (idle ~20 RMS -> ~+13.5 dB boost) hit by sudden loud close-talk speech (amp 16000):
+        // ducks immediately below SOFT_KNEE_AMPLITUDE without clipping, then recovers after speech ends.
+        val quietCond = MicPcmConditioner(sampleRateHz = rate, highPassHz = 80.0, autoGain = true)
+        quietCond.process(sineWithDc(rate = rate, count = 8000, hz = 400.0, amp = 28.0))
+        val preGainDb = quietCond.appliedGainDb
+        assertTrue("expected > 12 dB boost on quiet mic, got $preGainDb", preGainDb > 12.0)
+
+        val loudOut = decode(quietCond.process(sineWithDc(rate = rate, count = 3200, hz = 700.0, amp = 16000.0)))
+        val maxLoud = loudOut.maxOf { abs(it.toInt()) }
+        assertTrue("loud close speech ducked cleanly without hard clipping: $maxLoud", maxLoud in 25000..27000)
+        // Once loud speech ends, auto-gain recovers back to the room's > 12 dB sensitivity without noise-floor pollution.
+        quietCond.process(sineWithDc(rate = rate, count = 8000, hz = 400.0, amp = 28.0))
+        assertTrue("expected recovery > 12 dB after loud speech, got ${quietCond.appliedGainDb}",
+            quietCond.appliedGainDb > 12.0)
+
+        // 3. Hardware mic mute (all-zero PCM) decays to exact zero bytes quickly and freezes auto-gain
+        // at the pre-mute room gain (~8.1 dB) instead of ramping up to +15 dB on digital zeros.
+        val modCond = MicPcmConditioner(sampleRateHz = rate, highPassHz = 80.0, autoGain = true)
+        modCond.process(sineWithDc(rate = rate, count = 9600, hz = 400.0, amp = 53.0))
+        val gainBeforeMute = modCond.appliedGainDb
+        assertTrue("expected moderate ~8 dB room boost, got $gainBeforeMute", gainBeforeMute in 7.5..8.7)
+        modCond.process(ByteArray(1600)) // 50 ms HPF tail decay
+        val mutedFrame = modCond.process(ByteArray(16000)) // 0.5 s of hardware-muted zeros
+        assertTrue("muted frame must be exact all-zero bytes for hardware-mute detection",
+            mutedFrame.all { it == 0.toByte() })
+        assertEquals(gainBeforeMute, modCond.appliedGainDb, 0.25)
     }
 }

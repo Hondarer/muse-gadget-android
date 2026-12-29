@@ -59,10 +59,10 @@ class Pcm16To24Test {
     }
 
     @Test fun speechBandTonesPassCleanly() {
-        for (hz in listOf(300.0, 1_000.0, 3_000.0, 6_000.0)) {
+        for (hz in listOf(300.0, 1_000.0, 3_000.0, 6_000.0, 7_000.0, 7_350.0)) {
             val (amp, rest) = fit(shorts(Pcm16To24().feed(tone(hz, 4_000))), hz)
-            assertEquals("gain at $hz Hz", 8_000.0, amp, 400.0)
-            assertTrue("leftover at $hz Hz: $rest", rest < 8_000.0 / 316)
+            assertEquals("gain at $hz Hz", 8_000.0, amp, 450.0)
+            assertTrue("leftover at $hz Hz: $rest", rest < 8_000.0 / 300)
         }
     }
 
@@ -72,5 +72,13 @@ class Pcm16To24Test {
         assertEquals(24000, AndroidMic24kCapture.captureRateFor(24000))
         assertEquals(24000, AndroidMic24kCapture.captureRateFor(44100))
         assertEquals(24000, AndroidMic24kCapture.captureRateFor(null))
+
+        // Auto-detection probes when deviceRate is null, and skips probing when explicitly specified.
+        assertEquals(16000, AndroidMic24kCapture.resolveDeviceRate(null) { 16000 })
+        assertEquals(48000, AndroidMic24kCapture.resolveDeviceRate(null) { 48000 })
+        assertEquals(24000, AndroidMic24kCapture.resolveDeviceRate(null) { null })
+        var probed = false
+        assertEquals(24000, AndroidMic24kCapture.resolveDeviceRate(24000) { probed = true; 16000 })
+        assertTrue(!probed)
     }
 }

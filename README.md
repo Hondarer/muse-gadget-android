@@ -89,7 +89,7 @@ val pairing = AndroidBlePairingServer(
 pairing.start()
 ```
 
-Voice calls use `RealtimeVoiceCall` with `AndroidMic24kCapture` and `AndroidPcm24kTrack` (measuring input/output latency automatically via `AudioTimestamp`, supporting 16/24/48 kHz microphones with an 80 Hz high-pass filter, live-adjustable software gain in dB, and raw-rate frames via `nextCapturedFrame()` for single-pass wake-word detection, configurable `AudioAttributes.USAGE_*` output streams, configurable silence timers via `CallSilenceConfig`, and optional `overallGraceSec` so Muse finishes an in-progress reply when the call time limit is reached). Video calls use `RealtimeVideoCall` with `AndroidH264SurfaceDecoder`.
+Voice calls use `RealtimeVoiceCall` with `AndroidMic24kCapture` and `AndroidPcm24kTrack` (measuring input/output latency automatically via `AudioTimestamp`, auto-detecting native 16/24/48 kHz microphone sample rates by default with an 80 Hz high-pass filter, noise-floor-guarded automatic preamp boost plus live-adjustable software gain in dB, and raw-rate frames via `nextCapturedFrame()` for single-pass wake-word detection, configurable `AudioAttributes.USAGE_*` output streams, configurable silence timers via `CallSilenceConfig`, and optional `overallGraceSec` so Muse finishes an in-progress reply when the call time limit is reached). Video calls use `RealtimeVideoCall` with `AndroidH264SurfaceDecoder`.
 
 ## Documentation
 

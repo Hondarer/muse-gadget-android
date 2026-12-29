@@ -231,44 +231,55 @@ class CapturedPcmFrame(
 /**
  * Start capture on the first read, so VM lookup and admission cannot queue pre-call audio.
  *
- * @param deviceRate the rate the microphone is opened at: 24000, 48000 (decimated here) or 16000
- *   (resampled here with [Pcm16To24]). Use the rate the device's microphone really runs at, from
- *   [nativeInputRate], so Android does not resample it on the way.
+ * @param deviceRate the rate the microphone is opened at (`16000`, `24000`, or `48000`), or `null`
+ *   (the default) to detect the microphone's native rate automatically via [nativeInputRate] and
+ *   [captureRateFor] so Android's capture path does not apply linear-interpolation resampling.
  * @param inputLatencyMs a known delay from the microphone to [nextFrame]. Null (the default)
  *   measures it from AudioRecord timestamps, and uses 0 until the device reports one.
  * @param audioSource the [MediaRecorder.AudioSource] passed to [AudioRecord] (defaults to
  *   [MediaRecorder.AudioSource.VOICE_RECOGNITION]).
- * @param gainDb software microphone gain in dB ([MicPcmConditioner.MIN_GAIN_DB]..[MicPcmConditioner.MAX_GAIN_DB]),
- *   applied before resampling so quiet far-field microphones reach the wake-word front end's operating range.
+ * @param gainDb manual software microphone gain in dB
+ *   ([MicPcmConditioner.MIN_GAIN_DB]..[MicPcmConditioner.MAX_GAIN_DB]), applied before resampling.
  * @param highPassHz first-order high-pass cutoff in Hz (defaults to [MicPcmConditioner.DEFAULT_HIGH_PASS_HZ],
  *   or `0.0` to disable) to remove DC offset and low-frequency rumble before gain.
+ * @param autoGain enables noise-floor-guarded slow automatic preamp boost (defaults to `true`, up to
+ *   [MicPcmConditioner.DEFAULT_MAX_AUTO_GAIN_DB]) so quiet far-field microphones reach the wake-word
+ *   front end's operating range without lifting background noise above the speech-activity gate.
  */
 class AndroidMic24kCapture(
-    val deviceRate: Int = 24000,
+    deviceRate: Int? = null,
     inputLatencyMs: Long? = null,
     val audioSource: Int = MediaRecorder.AudioSource.VOICE_RECOGNITION,
     gainDb: Double = 0.0,
     val highPassHz: Double = MicPcmConditioner.DEFAULT_HIGH_PASS_HZ,
+    val autoGain: Boolean = true,
 ) : VoicePcmSource, java.io.Closeable {
     private val fixedInputLatencyMs: Long? = inputLatencyMs
+    val deviceRate: Int
 
     init {
-        require(deviceRate == 16000 || deviceRate == 24000 || deviceRate == 48000)
+        require(deviceRate == null || deviceRate == 16000 || deviceRate == 24000 || deviceRate == 48000)
         require(fixedInputLatencyMs == null || fixedInputLatencyMs in 0L..RealtimeVoiceCall.MAX_DEVICE_LATENCY_MS)
+        this.deviceRate = resolveDeviceRate(deviceRate) { nativeInputRate(audioSource) }
     }
 
     private val conditioner = MicPcmConditioner(
-        sampleRateHz = deviceRate,
+        sampleRateHz = this.deviceRate,
         highPassHz = highPassHz,
         gainDb = gainDb,
+        autoGain = autoGain,
     )
 
-    /** Software microphone gain in dB, mutable while capture is running. */
+    /** Manual software microphone gain in dB, mutable while capture is running. */
     var gainDb: Double
         get() = conditioner.gainDb
         set(value) {
             conditioner.gainDb = value
         }
+
+    /** Total currently applied software gain in dB (manual [gainDb] plus live [autoGain] boost). */
+    val appliedGainDb: Double
+        get() = conditioner.appliedGainDb
 
     private val latency = LatencyMeter(fallbackMs = 0L)
     private val stamp = AudioTimestamp()
@@ -287,14 +298,14 @@ class AndroidMic24kCapture(
 
     override val realtime = true
     /** Bytes read per 40 ms frame at [deviceRate]. */
-    private val readBytes = FRAME * deviceRate / 24000
-    private val decimator = if (deviceRate == 48000) Pcm48To24Downsampler() else null
-    private val upsampler = if (deviceRate == 16000) Pcm16To24() else null
-    private val minBuf = AudioRecord.getMinBufferSize(deviceRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+    private val readBytes = FRAME * this.deviceRate / 24000
+    private val decimator = if (this.deviceRate == 48000) Pcm48To24Downsampler() else null
+    private val upsampler = if (this.deviceRate == 16000) Pcm16To24() else null
+    private val minBuf = AudioRecord.getMinBufferSize(this.deviceRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
     @SuppressLint("MissingPermission")
     private val record = AudioRecord(
-        audioSource, deviceRate, AudioFormat.CHANNEL_IN_MONO,
-        AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf, QUEUE * deviceRate / 24000),
+        audioSource, this.deviceRate, AudioFormat.CHANNEL_IN_MONO,
+        AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf, QUEUE * this.deviceRate / 24000),
     ).apply {
         if (state != AudioRecord.STATE_INITIALIZED) {
             release()
@@ -370,6 +381,14 @@ class AndroidMic24kCapture(
             16000 -> 16000
             48000 -> 48000
             else -> 24000
+        }
+
+        internal inline fun resolveDeviceRate(requested: Int?, probeNativeRate: () -> Int?): Int {
+            if (requested != null) {
+                require(requested == 16000 || requested == 24000 || requested == 48000)
+                return requested
+            }
+            return captureRateFor(probeNativeRate())
         }
     }
 }
