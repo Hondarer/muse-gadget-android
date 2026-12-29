@@ -10,7 +10,7 @@ Supports **Android 9 (API 28) and later** (since `v0.3.0`; `v0.1.0` and `v0.2.0`
 |---|---|---|
 | `core` | BLE Pairing v5, Device API, Noise XX, Control Link, Commands & `device.skills`, Chat, TTS, Crash Reports | No native code |
 | `media-rtc` | Realtime voice, H.264 video reception, two-way Opus calls, 16/24/48 kHz audio engine, Avatar sync, `sound.play` | Pulls the matching version of `core` |
-| `wakeword` | "Hey Muse" wake-word inference, 24 kHz to 16 kHz resampling, pre-roll buffer | Standalone |
+| `wakeword` | "Hey Muse" wake-word inference, 16/24/48 kHz input, pre-roll buffer | Standalone |
 
 `media-rtc` (`libmuse_opus.so`, Xiph libopus 1.5.2) and `wakeword` (`libmuse_wakeword.so`, Meta's "Hey Muse" model) bundle prebuilt JNI libraries for `armeabi-v7a` and `arm64-v8a`. Consumer apps do not need an NDK toolchain.
 
@@ -89,7 +89,7 @@ val pairing = AndroidBlePairingServer(
 pairing.start()
 ```
 
-Voice calls use `RealtimeVoiceCall` with `AndroidMic24kCapture` and `AndroidPcm24kTrack` (measuring input/output latency automatically via `AudioTimestamp`, supporting 16/24/48 kHz microphones, configurable `AudioAttributes.USAGE_*` output streams, configurable silence timers via `CallSilenceConfig`, and optional `overallGraceSec` so Muse finishes an in-progress reply when the call time limit is reached). Video calls use `RealtimeVideoCall` with `AndroidH264SurfaceDecoder`.
+Voice calls use `RealtimeVoiceCall` with `AndroidMic24kCapture` and `AndroidPcm24kTrack` (measuring input/output latency automatically via `AudioTimestamp`, supporting 16/24/48 kHz microphones with an 80 Hz high-pass filter, live-adjustable software gain in dB, and raw-rate frames via `nextCapturedFrame()` for single-pass wake-word detection, configurable `AudioAttributes.USAGE_*` output streams, configurable silence timers via `CallSilenceConfig`, and optional `overallGraceSec` so Muse finishes an in-progress reply when the call time limit is reached). Video calls use `RealtimeVideoCall` with `AndroidH264SurfaceDecoder`.
 
 ## Documentation
 

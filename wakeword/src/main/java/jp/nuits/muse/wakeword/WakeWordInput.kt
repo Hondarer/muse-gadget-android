@@ -2,8 +2,6 @@ package jp.nuits.muse.wakeword
 
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 
 /** A detected call's queued 24 kHz mono PCM. The input belongs to this call only. */
 class WakeWordInput internal constructor(private val queue: PreRollFrameBuffer) {
@@ -42,9 +40,7 @@ class WakeWordInput internal constructor(private val queue: PreRollFrameBuffer) 
                 val pcm = source() ?: break
                 if (!wake.isCompleted) {
                     queue.pushFrame(pcm, 0)
-                    val samples = ShortArray(pcm.size / 2)
-                    ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(samples)
-                    if (detector.feed24k(samples)) {
+                    if (detector.feedPcm(pcm, sampleRateHz = 24000)) {
                         queue.startCapture()
                         wake.complete(true)
                     }

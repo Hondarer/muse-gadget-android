@@ -103,4 +103,40 @@ class WakeWordInputTest {
         val failure = runCatching { broken.listenForCalls({ ByteArray(2) }, true) { error("admitted") } }.exceptionOrNull()
         assertEquals("detector unavailable", failure?.message)
     }
+
+    @Test fun feedPcmDispatchesLittleEndianSamplesAcrossSupportedRates() {
+        val seen = mutableListOf<Pair<Int, List<Short>>>()
+        val multi = object : WakeDetector {
+            override fun reset() {}
+            override fun feed16k(pcm16k: ShortArray, frames: Int): Boolean {
+                seen += 16000 to pcm16k.take(frames)
+                return false
+            }
+            override fun feed24k(pcm24k: ShortArray, frames: Int): Boolean {
+                seen += 24000 to pcm24k.take(frames)
+                return true
+            }
+            override fun feed48k(pcm48k: ShortArray, frames: Int): Boolean {
+                seen += 48000 to pcm48k.take(frames)
+                return false
+            }
+        }
+        val bytes = byteArrayOf(0x34, 0x12, 0x80.toByte(), 0xff.toByte())
+        assertFalse(multi.feedPcm(bytes, sampleRateHz = 16000))
+        assertTrue(multi.feedPcm(bytes, sampleRateHz = 24000))
+        assertFalse(multi.feedPcm(bytes, sampleRateHz = 48000))
+        assertEquals(
+            listOf(
+                16000 to listOf(0x1234.toShort(), (-128).toShort()),
+                24000 to listOf(0x1234.toShort(), (-128).toShort()),
+                48000 to listOf(0x1234.toShort(), (-128).toShort()),
+            ),
+            seen,
+        )
+        assertThrows(IllegalArgumentException::class.java) { multi.feedPcm(byteArrayOf(1), sampleRateHz = 16000) }
+        assertThrows(IllegalArgumentException::class.java) { multi.feedPcm(bytes, sampleRateHz = 44100) }
+        val only24k = Detector()
+        assertThrows(UnsupportedOperationException::class.java) { only24k.feedPcm(bytes, sampleRateHz = 16000) }
+        assertThrows(UnsupportedOperationException::class.java) { only24k.feedPcm(bytes, sampleRateHz = 48000) }
+    }
 }

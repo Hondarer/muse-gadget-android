@@ -57,10 +57,11 @@ FEATURES = [
      "verify_voice retryRequiresStrictAcknowledgement handlesEverySplitIncludingMultibyteAndCrLf aliasesSettleInOrderWithoutRemovingNewerWork onlyCurrentProviderWordsAndAudioSurviveReplacement deviceOutputAndInputLatencyExtendHalfDuplexGateFlushAndDrain callsRequireOneExactMatchEvenWhenVmHasOnlyUrl"),
     ("voice_audio",
      "voice_audio",
-     "VoicePcmSource VoicePcmSink AndroidPcm24kTrack WavAudio MicInput checkAudio",
+     "VoicePcmSource VoicePcmSink AndroidPcm24kTrack AndroidMic24kCapture CapturedPcmFrame MicPcmConditioner WavAudio MicInput checkAudio",
      "verify_wav wavReadChecksDeclaredLength wavReadUnknownLength wavReadLargeDeclaredLengthIsNotPlaceholder wavReadNonseekableInput "
      "micThresholdIsCheckedBeforeCapture discardedSpeechDoesNotOpenOrExtendTheMicTail "
-     "microphoneStatsAndFalseWakeIgnorePrerollAndEof impulseMatchesVoiceAudioAcrossOddBoundaries"),
+     "microphoneStatsAndFalseWakeIgnorePrerollAndEof impulseMatchesVoiceAudioAcrossOddBoundaries "
+     "removesDcOffsetWithoutStartupSpikeAndAmplifiesQuietSpeechBand"),
     ("rtc video_call voice_video",
      "rtc_media_dns rtc_rtp rtc_srtp video_call",
      "RealtimeVideoCall RtcMediaSession RtcJoin AndroidH264SurfaceDecoder VideoStream VideoOutputs VideoInput",
@@ -71,7 +72,8 @@ FEATURES = [
      "wakeword_catch_up wakeword_check wakeword_cli wakeword_esp32_sync wakeword_input wakeword_setup",
      "WakeWordDetector WakeWordInput PreRollFrameBuffer listenForCalls selfCheck",
      "finiteAudioPausesAtCapacityAndRetainsTheLastSecondBeforeDetection liveOverflowIsExplicitAndCannotTriggerAnotherCall "
-     "disablingListeningCancelsTheWakeCallAndStopsCapture failedCleanupAndCancellationStopListeningAndNoWakeNeverInvokes"),
+     "disablingListeningCancelsTheWakeCallAndStopsCapture failedCleanupAndCancellationStopListeningAndNoWakeNeverInvokes "
+     "feedPcmDispatchesLittleEndianSamplesAcrossSupportedRates"),
     ("",
      "",
      "AvatarSync soundPlayCommand AndroidSoundPlayer",
