@@ -229,7 +229,13 @@ class GadgetStateStore(internal val dir: File) {
     }
 
     /** Atomically marks and removes a pairing rejected by Muse, keeping rejected.json if deletion fails. */
-    fun reject(pairing: SavedPairing, hold: Boolean = false): Boolean = synchronized(lock) {
+    fun reject(pairing: SavedPairing, hold: Boolean = false): Boolean = rejectIf(hold) { it == pairing }
+
+    /** Rejects whatever this owner's pairing is now, including tokens rotated since it connected. */
+    internal fun rejectOwner(pairingId: String, hold: Boolean = false): Boolean =
+        rejectIf(hold) { it.pairingId == pairingId }
+
+    private fun rejectIf(hold: Boolean, matches: (SavedPairing) -> Boolean): Boolean = synchronized(lock) {
         if (!pairingFile.exists()) return true
         val currentObj = try {
             strictObject(pairingFile.readText(Charsets.UTF_8))
@@ -237,17 +243,17 @@ class GadgetStateStore(internal val dir: File) {
             return false
         }
         val current = SavedPairing.fromJson(currentObj) ?: return false
-        if (current != pairing) return false
+        if (!matches(current)) return false
         val rawFp = pairingFingerprint(currentObj)
         revokedFingerprints.add(rawFp)
-        revokedFingerprints.add(pairingFingerprint(pairing))
+        revokedFingerprints.add(pairingFingerprint(current))
         forgetPairingCache()
         val marked = runCatching {
             writeAtomic(rejectedFile, JSONObject().put("pairing", rawFp).toString())
         }.isSuccess
         if (hold) {
             runCatching {
-                val note = JSONObject().put("node_id", pairing.nodeId)
+                val note = JSONObject().put("node_id", current.nodeId)
                     .put("held_at", System.currentTimeMillis() / 1000L)
                 writeAtomic(heldFile, note.toString())
             }

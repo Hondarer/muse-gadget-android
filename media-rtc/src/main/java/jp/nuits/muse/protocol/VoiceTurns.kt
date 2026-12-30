@@ -14,6 +14,13 @@ internal class VoiceTurns(private val emit: (VoiceCallEvent) -> Unit) {
     private var inputItem: String? = null
     private val suppressedItems = LinkedHashSet<String>()
 
+    /** A response can be announced before the turn_started that ties its submission to an input. */
+    private class EarlyResponse(val id: String?, val submission: String) {
+        var done = false
+        var interrupted = false
+    }
+    private val earlyResponses = ArrayDeque<EarlyResponse>()
+
     private val active = linkedMapOf<String, String>()
     private val settled = mutableMapOf<String, String>()
     private val retired = mutableSetOf<String>()
@@ -129,12 +136,24 @@ internal class VoiceTurns(private val emit: (VoiceCallEvent) -> Unit) {
         val first = !isSuppressed && item !in active.values && item !in settled.values
         active[id] = item
         if (isSuppressed) retired.add(id)
+        val early = earlyResponses.filter { it.submission == id }
+        earlyResponses.removeAll(early)
+        if (!isSuppressed && item == inputItem) early.forEach(::adopt)
         if (first && listener != null && item == inputItem) {
             val turn = VoiceTurn(item, id)
             current = turn
             listener?.onInputCommitted(turn)
         }
         return !isSuppressed
+    }
+
+    private fun adopt(response: EarlyResponse) {
+        when {
+            response.interrupted -> interrupted = true
+            response.done -> completedResponse = true
+            response.id == null -> anonymousResponses++
+            else -> responses.add(response.id)
+        }
     }
 
     private fun settle(id: String): Boolean {
@@ -161,11 +180,27 @@ internal class VoiceTurns(private val emit: (VoiceCallEvent) -> Unit) {
         if (keep) keptReply = true else awaitingReply = false
     }
 
+    private fun completed(response: JSONObject?) = when (response?.opt("status")) {
+        null, "completed" -> true
+        else -> false
+    }
+
     fun response(kind: String, response: JSONObject?) {
         val id = ReplyGate.identifier(response?.opt("id"))
-        if (listener != null && inputItem != null) {
-            val submission = ReplyGate.identifier(response?.opt("submission_message_id"))
-            val matches = submission == null || (active[submission] ?: settled[submission]) == inputItem
+        val submission = ReplyGate.identifier(response?.opt("submission_message_id"))
+        val submissionItem = submission?.let { active[it] ?: settled[it] }
+        val early = if (kind == "response.created") null else earlyResponses.firstOrNull {
+            !it.done && it.id == id &&
+                (id != null || it.submission == submission || submission == null && anonymousResponses == 0)
+        }
+        if (listener != null && kind == "response.created" && submission != null && submissionItem == null) {
+            if (earlyResponses.size >= ReplyGate.MAX_IDS) earlyResponses.removeFirst()
+            earlyResponses.addLast(EarlyResponse(id, submission))
+        } else if (early != null) {
+            early.done = true
+            early.interrupted = !completed(response)
+        } else if (listener != null && inputItem != null) {
+            val matches = submission == null || submissionItem == inputItem
             if (kind == "response.created" && matches) {
                 check(responses.size + anonymousResponses < 1024)
                 if (id == null) anonymousResponses++ else responses.add(id)
@@ -179,16 +214,12 @@ internal class VoiceTurns(private val emit: (VoiceCallEvent) -> Unit) {
                     responses.remove(id)
                 }
                 if (matched) {
-                    when (response?.opt("status")) {
-                        null, "completed" -> completedResponse = true
-                        else -> interrupted = true
-                    }
+                    if (completed(response)) completedResponse = true else interrupted = true
                 }
             }
         }
         if (kind == "response.created") {
             latestResponseId = id
-            val submission = ReplyGate.identifier(response?.opt("submission_message_id"))
             openResponse = id
             unmarked = submission == null
             if (awaitingReply && id != null &&

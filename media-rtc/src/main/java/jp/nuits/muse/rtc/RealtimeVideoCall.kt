@@ -91,9 +91,9 @@ class RealtimeVideoCall(
             playbackQueue.clear()
             playbackBytes = 0
             writingAudible = false
+            playingUntilMs = monotonicMs() - 300
+            speechEndMs = 0L
         }
-        playingUntilMs = monotonicMs() - 300
-        speechEndMs = 0L
         try {
             sinkRef?.flushPcm()
         } catch (_: Exception) {
@@ -275,8 +275,10 @@ class RealtimeVideoCall(
         }
     }
 
-    internal fun isPlaybackActive(now: Long): Boolean =
-        now < playingUntilMs || synchronized(playbackLock) { writingAudible || playbackQueue.any { it.second } }
+    // Read together: a write that completes in between moves its audio from the flag to the deadline.
+    internal fun isPlaybackActive(now: Long): Boolean = synchronized(playbackLock) {
+        now < playingUntilMs || writingAudible || playbackQueue.any { it.second }
+    }
 
     private suspend fun watch(rtc: RtcMediaSession, started: Long): String {
         while (true) {
@@ -353,8 +355,11 @@ class RealtimeVideoCall(
                 if (audible) {
                     val outLatency = safeDeviceLatencyMs { sink.outputLatencyMs }
                     val finished = now + heldMs + outLatency
-                    speechEndMs = maxOf(speechEndMs, finished)
-                    playingUntilMs = maxOf(playingUntilMs, finished + RealtimeVoiceCall.SETTLE_MS)
+                    synchronized(playbackLock) {
+                        speechEndMs = maxOf(speechEndMs, finished)
+                        playingUntilMs = maxOf(playingUntilMs, finished + RealtimeVoiceCall.SETTLE_MS)
+                        writingAudible = false
+                    }
                     activityMs = now
                 }
             } finally {

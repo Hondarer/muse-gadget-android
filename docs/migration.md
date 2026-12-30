@@ -47,8 +47,8 @@ suspend fun talk(store: GadgetStateStore, vmId: String, threadId: String?): Stri
 |---|---|
 | 画面と無音終了 | 音声の `screen` は既定で false。画面付き端末は true を明示する。アプリ独自の短いカウントダウンには `silenceTimer` を渡す。 |
 | 期限 | 無音45秒、全体300秒、全体上限到達時の返答完了猶予0秒（`overallGraceSec`、推奨上限 `DEFAULT_OVERALL_GRACE_SEC = 120.0`）、準備35秒、終了10秒。映像通話はメディア未着10秒。引数名は順に `idleTimeoutSec`、`overallTimeoutSec`、`overallGraceSec`、`readyTimeoutSec`、`cleanupTimeoutSec`、`mediaTimeoutSec`。`overallGraceSec > 0` の場合、全体上限到達時点で新規マイク送信を止め、進行中の Muse の返答再生完了のみを最大 `overallGraceSec` まで待ってから終了する。 |
-| PCM 入出力 | 24 kHz モノラル PCM16LE。`AndroidMic24kCapture` は初回フレーム読み取り時にマイクを開き、既定（`deviceRate = null`）ではその初回読み取り時に API 29+ の `nativeInputRate(audioSource)` と `captureRateFor(...)` で端末マイクのネイティブレート（`16000`・`24000`・`48000`）を自動検出し、`16000` Hz 時は広帯域 `Pcm16To24` 窓付き sinc 変換を行う（固定レート指定も可。自動検出時の `deviceRate` プロパティは初回読み取り前まで `null`）。`audioSource`（既定 `VOICE_RECOGNITION`）、1次ハイパスフィルタ `highPassHz`（既定 `80.0` Hz、`0.0` で無効）、ノイズフロア上限付きの自動プリアンプ補正 `autoGain`（既定 `true`、最大 `+15.0` dB、実効ゲインは `appliedGainDb`、発話判定補正用の自動倍率は `autoGainScale`）、手動ソフトウェアゲイン `gainDb`（既定 `0.0` dB、`-24.0..30.0` dB、開始前後とも変更可、単体処理は `MicPcmConditioner`）に対応し、`nextCapturedFrame()` でリサンプル前の `nativePcm` と通話用の `pcm24k` を両方取得できる。`AndroidPcm24kTrack` は `usage` で `AudioAttributes.USAGE_*`（既定 `USAGE_ASSISTANT`）を選べる。入出力遅延は既定（`null`）で `AudioTimestamp` から自動実測し、固定値で上書きする場合のみ `inputLatencyMs` / `outputLatencyMs`（最大 2000 ms）を渡す。 |
-| ペアリング状態 | `GadgetStateStore.pairingState()` で `GONE` / `VALID` / `INVALID` / `UNCLEAR` / `REJECTED` を区別できる。Muse 側で削除・失効されたペアリングは `reject()` により `rejected.json` へ記録され、再起動後も再接続しない。`LinkSession` の `onUnpaired` で解除通知直後に処理できる。 |
+| PCM 入出力 | 24 kHz モノラル PCM16LE。`AndroidMic24kCapture` は初回フレーム読み取り時にマイクを開き、既定（`deviceRate = null`）ではその初回読み取り時に API 29+ の `nativeInputRate(audioSource)` と `captureRateFor(...)` で端末マイクのネイティブレート（`16000`・`24000`・`48000`）を自動検出し、`16000` Hz 時は広帯域 `Pcm16To24` 窓付き sinc 変換を行う（固定レート指定も可。自動検出時の `deviceRate` プロパティは初回読み取り前まで `null`）。`audioSource`（既定 `VOICE_RECOGNITION`）、1次ハイパスフィルタ `highPassHz`（既定 `80.0` Hz、`0.0` で無効）、ノイズフロア上限付きの自動プリアンプ補正 `autoGain`（既定 `true`、最大 `+15.0` dB、実効ゲインは `appliedGainDb`、発話判定補正用の自動倍率は `autoGainScale`）、手動ソフトウェアゲイン `gainDb`（既定 `0.0` dB、`-24.0..30.0` dB、開始前後とも変更可、単体処理は `MicPcmConditioner`）に対応し、`nextCapturedFrame()` でリサンプル前の `nativePcm` と通話用の `pcm24k` を両方取得できる。各フレームの `captureEndElapsedMs` は録音が終わった時刻（`SystemClock.elapsedRealtime` 基準）で、読み取り後の処理が遅れても変わらない。録音時刻を取得できない端末で、録音バッファにたまっていた音声は `null` になる。`AndroidPcm24kTrack` は `usage` で `AudioAttributes.USAGE_*`（既定 `USAGE_ASSISTANT`）を選べる。入出力遅延は既定（`null`）で `AudioTimestamp` から自動実測し、固定値で上書きする場合のみ `inputLatencyMs` / `outputLatencyMs`（最大 2000 ms）を渡す。 |
+| ペアリング状態 | `GadgetStateStore.pairingState()` で `GONE` / `VALID` / `INVALID` / `UNCLEAR` / `REJECTED` を区別できる。Muse 側で削除・失効されたペアリングは `reject()` により `rejected.json` へ記録され、再起動後も再接続しない。`GadgetService` は、接続中にトークンが更新されていても同じペアリングなら失効させ、別のペアリングへ切り替わっていれば残す。`LinkSession` の `onUnpaired` で解除通知直後に処理できる。 |
 | マイク | 既定は半二重。ヘッドホン等で全二重を使う場合は `halfDuplex = false`。 `micThreshold` は 0〜32767、0 で無効。閾値を設定した場合、送信した発話の収録時点から400ミリ秒は小声も通す。保留などで送信前に破棄した発話はこの期間を延ばさない。音声の `collectMicStats = true` で `micStats`（`sentSamples`・`mutedSamples`・`belowThresholdFrames`・ゲート破棄分 `gatedSamples` / `gatedSeconds`）を参照できる。 |
 | WAV 入力 | `WavAudio` は `data` の長さが `0xffffffff` または `0x7fffffff` の場合、入力の終端まで読み取る。このとき最後のサンプルが1バイトしかない場合や、長さが確定している入力で必要なサンプルが不足する場合、`nextFrame()` が `IllegalArgumentException` を送出する。通話中の読み取りエラーも扱う。 |
 | イベント | `ResponseStarted`、`ResponseDone`、`AudioChunk` を扱う。 `PlaybackFlushed.responseIds` は破棄した応答を表す。 `AudioChunk.offset` はサンプル単位。コールバックで録音・再生を待たない。 |
@@ -57,7 +57,7 @@ suspend fun talk(store: GadgetStateStore, vmId: String, threadId: String?): Stri
 
 起動語で通話を開始すると、誤検出でも通話が終わるまでマイク入力が送られる。待機を無効にしたときに発信準備と通話も中止できるよう、`onWake` から同じコルーチンで通話を実行し、`listenForCalls` のジョブをキャンセルして終了を待つ。
 
-`onWake` の中で VM と所有者を再確認する。入力には `WakeWordInput.nextFrame()`・`backlogBytes()`・`autoGainScale` を渡し（`listenForCalls` には `autoGainScale = { mic.autoGainScale }` を渡す）、`wakePreRollBytes` に `preRollBytes` を指定する。起動語を除いた場合も値は 0 とする。音声通話ではプリロール後の送信音声に5秒発話がなければ `no_speech` で終了する。手動発信は `wakePreRollBytes = null`。ライブの開始待ちバッファが上限を超えた場合は `WakeWordBacklogException` となる。検出器の再待機前に通話の終了を確認する。
+`onWake` の中で VM と所有者を再確認する。入力には `WakeWordInput.nextFrame()`・`backlogBytes()`・`autoGainScale` を渡し（`listenForCalls` には `autoGainScale = { mic.autoGainScale }` を渡す）、`wakePreRollBytes` に `preRollBytes` を指定する。起動語を除いた場合も値は 0 とする。音声通話ではプリロール後の送信音声に5秒発話がなければ `no_speech` で終了する。発話と判定するのは、300 RMS（自動ゲイン適用前の換算）以上の音声か、自動ゲイン有効時に音量・声の高さ・音色が変わりながら80ミリ秒以上続く小声。大きさや高さが一定の雑音・電子音では終了を取り消さない。プリロール内の音は80ミリ秒に数えない。手動発信は `wakePreRollBytes = null`。ライブの開始待ちバッファが上限を超えた場合は `WakeWordBacklogException` となる。検出器の再待機前に通話の終了を確認する。
 
 ## 終了と接続の扱い
 
@@ -71,7 +71,7 @@ suspend fun talk(store: GadgetStateStore, vmId: String, threadId: String?): Stri
 ## 再設定と効果音
 
 - BLE の再設定に限り `start(force = true)` を使う。既定は現在の接続での確認。Wi-Fi 設定をアプリに委ねるときは `mode = ProvisioningMode.CONFIGURE_WIFI` と `wifiSetup` を同時に渡す。`TOKENS_ONLY` は接続確認を行わないため `SavedPairing.vmVerifiedAtSetup` が false になる。
-- 独自の `SoundPlayer` は `interruptions: Long` を持ち、通話開始・消音・停止で増やす。`play(mp3, limitMs, beforeStart)` の準備完了後、再生直前に `beforeStart()` を呼ぶ。消音時は `State.MUTED` を返す。`AndroidSoundPlayer.isPlayingOrInEchoTail()` および `PlaybackEchoGuard` で再生中＋終了後の残響時間（既定 220 ms）を一貫して判定できる。MP3 の上限は 512 KiB、ダウンロードは45秒、再生は30秒。取得が終わるまでの中断でも古い音を再生しない。
+- 独自の `SoundPlayer` は `interruptions: Long` を持ち、通話開始・消音・停止で増やす。`play(mp3, limitMs, beforeStart)` の準備完了後、再生直前に `beforeStart()` を呼ぶ。消音時は `State.MUTED` を返す。`AndroidSoundPlayer.isPlayingOrInEchoTail()` および `PlaybackEchoGuard` で再生中＋終了後の残響時間（既定 220 ms）を一貫して判定できる。録音は遅れて届くため、マイク音声を除外するかどうかは `PlaybackEchoGuard.overlaps(player, captureStartElapsedMs)` に録音開始時刻（`captureEndElapsedMs` からフレーム長を引いた値）を渡して判定する。MP3 の上限は 512 KiB、ダウンロードは45秒、再生は30秒。取得が終わるまでの中断でも古い音を再生しない。
 
 ## Voice silence limits
 
@@ -84,5 +84,5 @@ suspend fun talk(store: GadgetStateStore, vmId: String, threadId: String?): Stri
 
 ## 音声ターン制御と返答ポーズ中の半二重保持
 
-- `RealtimeVoiceCall` の開始前に `setTurnListener(VoiceTurnListener)` を登録すると、有効な発話が受理された時点で `onInputCommitted(VoiceTurn)`、対象ターンの処理と可聴音声の再生が完了した時点で `onPlaybackCompleted(VoiceTurn)` を受け取れる。`stopInput()` は通話接続と音声出力を維持したまま以降の音声入力取得・送信を停止する（録音デバイスの解放は呼び出し側で行う）。
+- `RealtimeVoiceCall` の開始前に `setTurnListener(VoiceTurnListener)` を登録すると、有効な発話が受理された時点で `onInputCommitted(VoiceTurn)`、対象ターンの処理と可聴音声の再生が完了した時点で `onPlaybackCompleted(VoiceTurn)` を受け取れる。応答の作成通知がターン開始より先に届いた場合も、同じ送信 ID で対応付ける。`stopInput()` は通話接続と音声出力を維持したまま以降の音声入力取得・送信を停止する（録音デバイスの解放は呼び出し側で行う）。
 - `RealtimeVoiceCall(..., holdMicDuringReplyTurn = true)` を指定すると、返答開始から終了まで文間の短い無音ポーズ中も半二重マイクゲートと `speaking` 状態を保持する（終了通知欠落時は 3 秒静穏で自動解除し、全二重や `bargeIn()` 割り込みは維持する）。

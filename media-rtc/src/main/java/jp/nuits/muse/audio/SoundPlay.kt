@@ -65,6 +65,17 @@ class PlaybackEchoGuard(val echoTailMs: Long = DEFAULT_SOUND_ECHO_TAIL_MS) {
         return own || (player?.isPlayingOrInEchoTail(nowElapsedMs) == true)
     }
 
+    /**
+     * True when microphone audio captured from [captureStartElapsedMs] can contain [player]'s output.
+     * Audio can be read well after it was captured, so checking only [nowElapsedMs] would let the
+     * end of a sound through once its tail has passed.
+     */
+    fun overlaps(
+        player: SoundPlayer?,
+        captureStartElapsedMs: Long,
+        nowElapsedMs: Long = android.os.SystemClock.elapsedRealtime(),
+    ): Boolean = isActive(player, nowElapsedMs) || isActive(player, captureStartElapsedMs)
+
     /** Holds suppression for [durationMs] from [nowElapsedMs] (for example, while a local chime plays). */
     fun suppressFor(durationMs: Long, nowElapsedMs: Long = android.os.SystemClock.elapsedRealtime()) {
         require(durationMs >= 0L) { "Suppression duration must be non-negative" }

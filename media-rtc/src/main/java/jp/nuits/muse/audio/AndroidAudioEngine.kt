@@ -7,6 +7,7 @@ import android.media.AudioRecord
 import android.media.AudioTimestamp
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import android.os.SystemClock
 import jp.nuits.muse.protocol.CheckStatus
 import jp.nuits.muse.protocol.DeviceCheck
 import jp.nuits.muse.protocol.RealtimeVoiceCall
@@ -223,14 +224,33 @@ internal fun writeAll(
  * One 40 ms microphone capture frame: [pcm24k] resampled for 24 kHz voice/video calls, and
  * [nativePcm] at [nativeSampleRate] (16, 24, or 48 kHz, after high-pass filtering and gain) so a
  * wake-word detector can consume the microphone's own rate without a second resampler pass.
+ *
+ * [captureEndElapsedMs] is when the last sample was recorded, on the `SystemClock.elapsedRealtime`
+ * clock. It is fixed at the read, so later delays do not make old audio look new. Null when the
+ * device reports no timestamp and the frame was already waiting in the recording buffer.
  */
 class CapturedPcmFrame(
     val pcm24k: ByteArray,
     val nativePcm: ByteArray,
     val nativeSampleRate: Int,
     val autoGainScale: Double = 1.0,
-    val captureLatencyMs: Long = 0L,
+    val captureEndElapsedMs: Long? = null,
 )
+
+// A read that waited at least this long emptied the buffer, so its frame ended as it returned.
+private const val LIVE_READ_MS = 15L
+
+/**
+ * [timestampMs] is the capture end from audio timestamps. One that trails the read by more than
+ * [RealtimeVoiceCall.MAX_DEVICE_LATENCY_MS] is a device error, not audio held in the buffer.
+ */
+internal fun captureEndMs(timestampMs: Long?, fixedLatencyMs: Long?, readEndMs: Long, blockedMs: Long): Long? = when {
+    fixedLatencyMs != null -> readEndMs - fixedLatencyMs
+    timestampMs != null && readEndMs - timestampMs <= RealtimeVoiceCall.MAX_DEVICE_LATENCY_MS ->
+        minOf(timestampMs, readEndMs)
+    blockedMs >= LIVE_READ_MS -> readEndMs
+    else -> null
+}
 
 /**
  * Start capture on the first read, so VM lookup and admission cannot queue pre-call audio or
@@ -328,12 +348,15 @@ class AndroidMic24kCapture(
     override val inputLatencyMs: Long
         get() = fixedInputLatencyMs ?: latency.value { measureInputLatency() }
 
-    private fun measureInputLatency(): Long? = synchronized(this) {
+    private fun measureInputLatency(): Long? =
+        timestampedCaptureEndMs()?.let { SystemClock.elapsedRealtime() - it }?.takeIf { it >= 0 }
+
+    /** When the newest frame read was captured, or null while the device gives no timestamp. */
+    private fun timestampedCaptureEndMs(): Long? = synchronized(this) {
         val session = activeSession
         if (closed || session == null) return null
-        if (session.record.getTimestamp(stamp, AudioTimestamp.TIMEBASE_MONOTONIC) != AudioRecord.SUCCESS) return null
-        val capturedAt = stamp.nanoTime + (framesRead - stamp.framePosition) * 1_000_000_000 / session.rate
-        ((System.nanoTime() - capturedAt) / 1_000_000).takeIf { it >= 0 }
+        if (session.record.getTimestamp(stamp, AudioTimestamp.TIMEBASE_BOOTTIME) != AudioRecord.SUCCESS) return null
+        (stamp.nanoTime + (framesRead - stamp.framePosition) * 1_000_000_000 / session.rate) / 1_000_000
     }
 
     override val realtime = true
@@ -405,23 +428,23 @@ class AndroidMic24kCapture(
         val session = openOrGetSession()
         if (session.record.recordingState != AudioRecord.RECORDSTATE_RECORDING) throw IOException("Microphone stopped")
         val frame = ByteArray(session.readBytes)
+        val readStart = SystemClock.elapsedRealtime()
         val count = session.record.read(frame, 0, frame.size, AudioRecord.READ_BLOCKING)
+        val readEnd = SystemClock.elapsedRealtime()
         if (count <= 0 || count % 2 != 0) throw IOException("AudioRecord read failed ($count)")
         framesRead += count / 2
+        val captureEnd = captureEndMs(timestampedCaptureEndMs(), fixedInputLatencyMs, readEnd, readEnd - readStart)
         val nativeBytes = if (count == frame.size) frame else frame.copyOf(count)
         session.conditioner.processInPlace(nativeBytes)
         val gainScale = session.conditioner.lastFrameAutoGainScale
         lastFrameAutoGainScale = gainScale
-        val frameLatencyMs = fixedInputLatencyMs
-            ?: measureInputLatency()?.coerceIn(0L, RealtimeVoiceCall.MAX_DEVICE_LATENCY_MS)
-            ?: 0L
         val pcm24k = session.decimator?.feed(nativeBytes) ?: session.upsampler?.feed(nativeBytes) ?: nativeBytes
         CapturedPcmFrame(
             pcm24k = pcm24k,
             nativePcm = nativeBytes,
             nativeSampleRate = session.rate,
             autoGainScale = gainScale,
-            captureLatencyMs = frameLatencyMs,
+            captureEndElapsedMs = captureEnd,
         )
     }
 

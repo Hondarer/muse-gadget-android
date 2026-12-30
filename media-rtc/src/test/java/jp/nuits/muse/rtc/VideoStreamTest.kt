@@ -99,8 +99,12 @@ class VideoStreamTest {
 
     @Test fun videoCountsQuietSpeechOnlyAfter80ms() {
         val speech = mutableListOf<Boolean>()
-        val pcm = ByteArray(1920) { if (it % 2 == 0) 154.toByte() else 0 }
-        frames(true, 0, 0, pcm, pcm) { speech.add(it) }
+        val rng = java.util.Random(42L)
+        fun noise() = ByteArray(1920).also {
+            java.nio.ByteBuffer.wrap(it).order(java.nio.ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+                .put(ShortArray(960) { (200 * rng.nextGaussian()).toInt().toShort() })
+        }
+        frames(true, 0, 0, noise(), noise()) { speech.add(it) }
         assertEquals(listOf(false, false, false, true), speech)
     }
 
@@ -230,6 +234,49 @@ class VideoStreamTest {
             releaseWrite.countDown()
             playJob.cancel()
             playJob.join()
+        }
+    }
+
+    @Test fun aWriteCompletingDuringTheCheckKeepsPlaybackActive() = runBlocking {
+        val link = jp.nuits.muse.protocol.LinkSession(
+            "localhost", "vm", "tok",
+            jp.nuits.muse.protocol.DeviceDescription("gadget-112233", "Test", "1"),
+        )
+        val sinkH264 = object : VideoH264Sink {
+            override val needsKeyframe = false
+            override fun writeUnit(accessUnit: ByteArray, size: Pair<Int, Int>?) {}
+        }
+        val call = RealtimeVideoCall(link, "gadget-112233", sinkH264)
+        // Hold the call's lock so the watchdog's check and the write's completion queue up for it.
+        val lock = requireNotNull(RealtimeVideoCall::class.java.getDeclaredField("playbackLock")
+            .apply { isAccessible = true }.get(call))
+        fun awaitBlocked(thread: Thread) {
+            repeat(2_000) { if (thread.state != Thread.State.BLOCKED) Thread.sleep(1) }
+            assertEquals(Thread.State.BLOCKED, thread.state)
+        }
+        repeat(20) {
+            call.bargeIn()
+            val now = jp.nuits.muse.protocol.monotonicMs()
+            var active = false
+            val check = Thread { active = call.isPlaybackActive(now) }
+            val audioSink = object : jp.nuits.muse.protocol.VoicePcmSink {
+                override val queueCapacityBytes = 1920 * 8
+                override val queuedBytes = 0
+                override fun writePcm(pcm: ByteArray): Int {
+                    check.start()
+                    awaitBlocked(check)
+                    return pcm.size
+                }
+                override fun flushPcm() = 0
+            }
+            call.onInboundAudio48k(ByteArray(3840) { if (it % 2 == 0) 0 else 20 })
+            val playJob = synchronized(lock) {
+                launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { call.play(audioSink, live = true) }
+            }
+            check.join(3_000)
+            playJob.cancel()
+            playJob.join()
+            assertTrue(active)
         }
     }
 

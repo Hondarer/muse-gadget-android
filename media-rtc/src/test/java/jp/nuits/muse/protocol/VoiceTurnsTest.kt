@@ -174,6 +174,43 @@ class VoiceTurnsTest {
         assertEquals(listOf(VoiceCallEvent.WorkingChanged(true), VoiceCallEvent.WorkingChanged(false)), events)
     }
 
+    @Test fun aResponseAnnouncedBeforeItsTurnStillCompletesIt() {
+        val committed = listen()
+        fun event(kind: String, id: String?, submission: String?, status: String? = null) = turns.response(kind,
+            JSONObject().put("id", id).put("submission_message_id", submission).put("status", status))
+        // The response may finish before or after its turn starts, and may have no ID of its own.
+        for ((n, id) in listOf("r1", "r2", null, null).withIndex()) {
+            turns.input("i$n")
+            event("response.created", id, "s$n")
+            if (n % 2 == 0) event("response.done", id, "s$n", "completed")
+            start("s$n", "i$n")
+            if (n % 2 == 1) {
+                settle("s$n")
+                assertNull(turns.completedIfDrained(true))
+                event("response.done", id, null, "completed")
+            } else settle("s$n")
+            assertNull(turns.completedIfDrained(false))
+            assertEquals(committed[n], turns.completedIfDrained(true))
+        }
+        // Interrupted, or belonging to another input: neither completes this one.
+        turns.input("cut")
+        event("response.created", "r", "s")
+        event("response.done", "r", "s", "cancelled")
+        start("s", "cut")
+        settle("s")
+        assertNull(turns.completedIfDrained(true))
+        turns.input("mine")
+        event("response.created", "other", "other-submission")
+        event("response.done", "other", "other-submission", "completed")
+        start("other-submission", "someone-else")
+        start("my-submission", "mine")
+        settle("other-submission")
+        settle("my-submission")
+        assertNull(turns.completedIfDrained(true))
+        reply("own", "my-submission")
+        assertEquals(committed.last(), turns.completedIfDrained(true))
+    }
+
     @Test fun approvalPausesIndicatorButUnidentifiedSettlementNeverRetiresTheActiveTurn() {
         start("a")
         for (bad in listOf(false, -1, "1", 1.5)) {

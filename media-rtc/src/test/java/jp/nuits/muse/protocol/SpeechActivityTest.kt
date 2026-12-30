@@ -2,8 +2,10 @@ package jp.nuits.muse.protocol
 
 import jp.nuits.muse.audio.MicPcmConditioner
 import jp.nuits.muse.rtc.Pcm16To24
+import jp.nuits.muse.rtc.Pcm24To48Upsampler
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.ByteBuffer
@@ -16,18 +18,6 @@ import kotlin.math.sqrt
 class SpeechActivityTest {
     private val rate = 16000
     private val frameSamples16k = 640 // 40 ms
-
-    private fun sineFrame16k(frameIndex: Int, rms: Double, hz: Double = 420.0, dc: Double = -500.0): ByteArray {
-        val amp = rms * sqrt(2.0)
-        val out = ByteArray(frameSamples16k * 2)
-        val buf = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-        val base = frameIndex * frameSamples16k
-        for (i in 0 until frameSamples16k) {
-            val v = (dc + amp * sin(2.0 * PI * hz * (base + i) / rate)).roundToInt().coerceIn(-32768, 32767)
-            buf.put(i, v.toShort())
-        }
-        return out
-    }
 
     private fun noiseFrame16k(rms: Double, rng: java.util.Random, dc: Double = -500.0): ByteArray {
         val out = ByteArray(frameSamples16k * 2)
@@ -83,235 +73,177 @@ class SpeechActivityTest {
         }
     }
 
+    private fun frame(samples: (Int) -> Double, frameIndex: Int, dc: Double = -500.0): ByteArray {
+        val out = ByteArray(frameSamples16k * 2)
+        val buf = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+        for (i in 0 until frameSamples16k) {
+            val v = dc + samples(frameIndex * frameSamples16k + i)
+            buf.put(i, v.roundToInt().coerceIn(-32768, 32767).toShort())
+        }
+        return out
+    }
+
+    /**
+     * Voiced syllables (280 ms of every 440 ms): pitch glides around 195 Hz and the formant moves
+     * from vowel to vowel. Unit RMS over the voiced part, silence in between.
+     */
+    private fun speech(sample: Int): Double {
+        val t = sample.toDouble() / rate
+        val syllable = (t / 0.44).toInt()
+        val at = t - syllable * 0.44
+        if (at > 0.28) return 0.0
+        val f0 = 195.0 + 25.0 * sin(2.0 * PI * 1.4 * t)
+        val phase = 2.0 * PI * 195.0 * t - 25.0 / 1.4 * kotlin.math.cos(2.0 * PI * 1.4 * t)
+        val formant = listOf(700.0, 350.0, 1100.0, 500.0)[syllable % 4] + 400.0 * at
+        var sum = 0.0
+        var power = 0.0
+        for (h in 1..14) {
+            val weight = 1.0 / (1.0 + ((h * f0 - formant) / 150.0).let { it * it }) + 0.05
+            sum += weight * sin(h * phase)
+            power += weight * weight / 2.0
+        }
+        return sin(PI * at / 0.28) * sqrt(2.0) * sum / sqrt(power)
+    }
+
+    private fun level(rms: Int, samples: Int = 960) = SpeechEvidence.of(rms, samples)
+
+    private class Heard(val app: Long?, val video: Long?, val noSpeechAt: Long?)
+
+    /** Runs captured frames through automatic gain, both call paths and the SDK wake guard. */
+    private fun listen(autoGain: Boolean, frames: Int, raw: (Int) -> ByteArray): Heard {
+        val conditioner = MicPcmConditioner(sampleRateHz = rate, autoGain = autoGain)
+        val upsampler = Pcm16To24()
+        val video = Pcm24To48Upsampler()
+        val app = SpeechActivity()
+        val videoApp = SpeechActivity()
+        val mic = MicInput(threshold = 0, collectStats = false)
+        mic.armWake(preRollBytes = 0)
+        var appAt: Long? = null
+        var videoAt: Long? = null
+        var noSpeechAt: Long? = null
+        var position = 0L
+        for (f in 0 until frames) {
+            val now = (f + 1) * 40L
+            val pcm = upsampler.feed(conditioner.process(raw(f)))
+            val scale = conditioner.lastFrameAutoGainScale
+            val sent = mic.prepare(pcm, eof = false, now = now, autoGainScale = scale)
+            if (app.update(sent.evidence) && appAt == null) appAt = now
+            val pcm48 = video.feed(pcm)
+            for (at in 0 until pcm48.size step 1920) {
+                val part = pcm48.copyOfRange(at, at + 1920)
+                val evidence = SpeechEvidence.of(RealtimeVoiceCall.pcmRms(part), 480, scale, part, 48000)
+                if (videoApp.update(evidence) && videoAt == null) videoAt = now
+            }
+            mic.sent(sent, eof = false, position = position)
+            position += pcm.size
+            if (mic.noSpeech && noSpeechAt == null) noSpeechAt = now
+        }
+        return Heard(appAt, videoAt, noSpeechAt)
+    }
+
     @Test fun quietSpeechCountsAfter80msInBothCallModes() {
-        for (ms in listOf(20L, 40L)) {
+        for (ms in listOf(20, 40)) {
             val activity = SpeechActivity()
-            repeat(50) { assertFalse(activity.update(60, ms.toInt() * 24)) }
-            repeat((80 / ms).toInt() - 1) { assertFalse(activity.update(154, ms.toInt() * 24)) }
-            assertTrue(activity.update(120, ms.toInt() * 24))
+            repeat(50) { assertFalse(activity.update(level(60, ms * 24))) }
+            repeat(80 / ms - 1) { assertFalse(activity.update(level(154, ms * 24))) }
+            assertTrue(activity.update(level(120, ms * 24)))
         }
     }
 
     @Test fun partialFramesCountActualSamples() {
         val activity = SpeechActivity()
-        repeat(19) { assertFalse(activity.update(154, 100)) }
-        assertTrue(activity.update(154, 20))
+        repeat(19) { assertFalse(activity.update(level(154, 100))) }
+        assertTrue(activity.update(level(154, 20)))
     }
 
     @Test fun isolatedPeaksAndPlaybackDoNotBridgeSpeech() {
         val activity = SpeechActivity()
-        assertFalse(activity.update(600, 960))
-        assertFalse(activity.update(48, 960))
-        assertFalse(activity.update(200, 960))
+        assertFalse(activity.update(level(600)))
+        assertFalse(activity.update(level(48)))
+        assertFalse(activity.update(level(200)))
         activity.reset()
-        assertFalse(activity.update(220, 960))
-        assertTrue(activity.update(210, 960))
+        assertFalse(activity.update(level(220)))
+        assertTrue(activity.update(level(210)))
     }
 
-    @Test fun autoGainScalingSeparatesAmbientRisesFromSpeechTimeoutWhileDetectingQuietSpeech() {
-        // 1. All 6 ambient rise scenarios (plus pink and brown HVAC/fan noise) must produce
-        // zero false speech and exact 5,000 ms expiry with both autoGain=false and autoGain=true.
-        val ambientScenarios = listOf(
-            Triple("sine 23->59", 23.0 to 59.0, "sine"),
-            Triple("sine 23->93", 23.0 to 93.0, "sine"),
-            Triple("sine 12->70", 12.0 to 70.0, "sine"),
-            Triple("noise 24->60", 24.0 to 60.0, "white"),
-            Triple("noise 24->100", 24.0 to 100.0, "white"),
-            Triple("noise 12->75", 12.0 to 75.0, "white"),
-            Triple("pink 12->75", 12.0 to 75.0, "pink"),
-            Triple("pink 24->100", 24.0 to 100.0, "pink"),
-            Triple("brown 12->75", 12.0 to 75.0, "brown"),
-            Triple("brown 24->100", 24.0 to 100.0, "brown"),
-        )
-        for ((label, levels, kind) in ambientScenarios) {
-            val preColored = when (kind) {
-                "pink" -> coloredNoiseFrames16k(25, levels.first, brown = false, seed = 42L)
-                "brown" -> coloredNoiseFrames16k(25, levels.first, brown = true, seed = 42L)
-                else -> emptyList()
-            }
-            val postColored = when (kind) {
-                "pink" -> coloredNoiseFrames16k(175, levels.second, brown = false, seed = 43L)
-                "brown" -> coloredNoiseFrames16k(175, levels.second, brown = true, seed = 43L)
-                else -> emptyList()
-            }
-            for (autoGain in listOf(false, true)) {
-                val conditioner = MicPcmConditioner(sampleRateHz = rate, autoGain = autoGain)
-                val upsampler = Pcm16To24()
-                val activity = SpeechActivity()
-                val timer = CallSilenceTimer(CallSilenceConfig(initialTimeoutMs = 5_000L)) {}
-                timer.expired(busy = false, nowMs = 0L)
-                val rng = java.util.Random(42L)
-                var speechFrames = 0
-                var expiredAtMs = -1L
-                for (f in 0 until 200) {
-                    val raw = when (kind) {
-                        "white" -> noiseFrame16k(if (f < 25) levels.first else levels.second, rng)
-                        "pink", "brown" -> if (f < 25) preColored[f] else postColored[f - 25]
-                        else -> sineFrame16k(f, if (f < 25) levels.first else levels.second)
-                    }
-                    val pcm24k = upsampler.feed(conditioner.process(raw))
-                    val rms = RealtimeVoiceCall.pcmRms(pcm24k)
-                    if (activity.update(rms, pcm24k.size / 2, conditioner.lastFrameAutoGainScale, pcm24k)) {
-                        speechFrames++
-                        timer.speech()
-                    }
-                    val nowMs = (f + 1) * 40L
-                    if (expiredAtMs < 0L && timer.expired(busy = false, nowMs = nowMs)) {
-                        expiredAtMs = nowMs
-                    }
+    @Test fun thresholdFollowsTheAutomaticGain() {
+        assertEquals(120, SpeechEvidence.thresholdFor(1.0))
+        assertEquals(480, SpeechEvidence.thresholdFor(4.0))
+        assertEquals(675, SpeechEvidence.thresholdFor(5.62341325))
+    }
+
+    @Test fun roomNoiseNeverClearsTheWakeGuardWithOrWithoutAutomaticGain() {
+        for ((before, after) in listOf(12.0 to 12.0, 12.0 to 75.0, 24.0 to 60.0, 24.0 to 100.0, 70.0 to 150.0, 80.0 to 140.0)) {
+            for (kind in listOf("white", "pink", "brown")) for (autoGain in listOf(false, true)) for (seed in 42L..45L) {
+                val rng = java.util.Random(seed)
+                val quiet = coloredNoiseFrames16k(25, before, brown = kind == "brown", seed = seed)
+                val loud = coloredNoiseFrames16k(125, after, brown = kind == "brown", seed = seed + 100)
+                val heard = listen(autoGain, 150) { f ->
+                    if (kind == "white") noiseFrame16k(if (f < 25) before else after, rng)
+                    else if (f < 25) quiet[f] else loud[f - 25]
                 }
-                assertEquals("$label autoGain=$autoGain must not false-trigger speech", 0, speechFrames)
-                assertEquals("$label autoGain=$autoGain must expire at 5000 ms", 5_000L, expiredAtMs)
+                val label = "$kind $before->$after autoGain=$autoGain seed=$seed"
+                assertEquals(label, 5_000L, heard.noSpeechAt)
+                // Below the unboosted 120 RMS floor the app's own silence timer must not restart either.
+                if (after <= 75.0) assertNull(label, heard.app ?: heard.video)
             }
-        }
-
-        // 2. Quiet and whisper far-field speech (restoring 78 & 99 RMS alongside 135 & 155 RMS)
-        // must trigger within 80 ms across Echo Show 5 idle (~24 RMS) and ultra-quiet (~12 RMS) rooms.
-        assertEquals(120, SpeechActivity.thresholdFor(1.0))
-        assertEquals(480, SpeechActivity.thresholdFor(4.0))
-        assertEquals(675, SpeechActivity.thresholdFor(5.62341325))
-        val speechProfiles = listOf(
-            24.0 to 155.0, // Echo Show 5 idle (~24 RMS) -> quiet speech (~155 RMS)
-            24.0 to 135.0, // Echo Show 5 idle (~24 RMS) -> softer quiet speech (~135 RMS)
-            24.0 to 99.0,  // Echo Show 5 idle (~24 RMS) -> soft whisper (~99 RMS, aided by autoGain)
-            12.0 to 135.0, // Ultra-quiet mic (~12 RMS, +15 dB autoGain) -> quiet speech (~135 RMS)
-            12.0 to 78.0,  // Ultra-quiet mic (~12 RMS, +15 dB autoGain) -> whisper (~78 RMS)
-        )
-        for ((idleRms, speechRms) in speechProfiles) {
-            val conditioner = MicPcmConditioner(sampleRateHz = rate, autoGain = true)
-            val upsampler = Pcm16To24()
-            val activity = SpeechActivity()
-            for (f in 0 until 25) {
-                val pcm24k = upsampler.feed(conditioner.process(sineFrame16k(f, idleRms)))
-                assertFalse(
-                    activity.update(
-                        RealtimeVoiceCall.pcmRms(pcm24k),
-                        pcm24k.size / 2,
-                        conditioner.lastFrameAutoGainScale,
-                        pcm24k,
-                    ),
-                )
-            }
-            val speech1 = upsampler.feed(conditioner.process(sineFrame16k(25, speechRms, hz = 1000.0)))
-            assertFalse(
-                activity.update(
-                    RealtimeVoiceCall.pcmRms(speech1),
-                    speech1.size / 2,
-                    conditioner.lastFrameAutoGainScale,
-                    speech1,
-                ),
-            )
-            val speech2 = upsampler.feed(conditioner.process(sineFrame16k(26, speechRms, hz = 1000.0)))
-            assertTrue(
-                "profile idle=$idleRms speech=$speechRms must trigger at 80 ms",
-                activity.update(
-                    RealtimeVoiceCall.pcmRms(speech2),
-                    speech2.size / 2,
-                    conditioner.lastFrameAutoGainScale,
-                    speech2,
-                ),
-            )
         }
     }
 
-    @Test fun quietSyllableModulatedVoicedSpeechAvoidsFiveSecondSilenceExpiry() {
-        // Synthetic voiced speech: harmonic glottal train (F0=195 Hz, formant emphasis 780/1560 Hz)
-        // with realistic syllable bursts (280 ms voiced / 440 ms pause) over 12 RMS background noise.
-        val totalFrames = 125 // 5.0 s
-        val totalSamples = totalFrames * frameSamples16k
-        val voiceWave = DoubleArray(totalSamples)
-        for (i in 0 until totalSamples) {
-            val t = i.toDouble() / rate
-            val cyclePos = (t % 0.72)
-            val env = if (cyclePos in 0.16..0.44) sin(PI * (cyclePos - 0.16) / 0.28) else 0.0
-            val f0 = 195.0 + 18.0 * sin(2.0 * PI * 1.4 * t)
-            val harmonics = 0.25 * sin(2.0 * PI * f0 * t) +
-                0.55 * sin(2.0 * PI * 4.0 * f0 * t) +
-                0.45 * sin(2.0 * PI * 6.0 * f0 * t) +
-                0.30 * sin(2.0 * PI * 8.0 * f0 * t)
-            voiceWave[i] = env * harmonics
+    @Test fun steadyTonesBuzzesAndBeepsAreNotSpeechAtAnyPitch() {
+        val sounds = mutableMapOf<String, (Int) -> Double>()
+        for (hz in listOf(300, 420, 600, 800, 1000, 1500, 3000, 4000)) {
+            sounds["$hz Hz"] = { i -> sqrt(2.0) * sin(2.0 * PI * hz * i / rate) }
+            sounds["$hz Hz beeps"] = { i ->
+                if (i % 8000 < 3200) sqrt(2.0) * sin(2.0 * PI * hz * i / rate) else 0.0
+            }
         }
-        val baseRms = sqrt(voiceWave.sumOf { it * it } / totalSamples)
-
-        for (overallRms in listOf(35.0, 45.0, 55.0, 75.0, 95.0)) {
-            val scale = overallRms / baseRms
+        for (hz in listOf(100, 120)) sounds["$hz Hz buzz"] = { i ->
+            (1..20).sumOf { sin(2.0 * PI * hz * it * i / rate) } / sqrt(10.0)
+        }
+        for ((name, sound) in sounds) for (after in listOf(75.0, 150.0)) for (autoGain in listOf(false, true)) {
             val rng = java.util.Random(42L)
-            val conditioner = MicPcmConditioner(sampleRateHz = rate, autoGain = true)
-            val upsampler = Pcm16To24()
-            val activity = SpeechActivity()
-            val timer = CallSilenceTimer(CallSilenceConfig(initialTimeoutMs = 5_000L)) {}
-            timer.expired(busy = false, nowMs = 0L)
-            var firstHitMs = -1L
-            var expired = false
-            for (f in 0 until totalFrames) {
-                val raw = ByteArray(frameSamples16k * 2)
-                val buf = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-                val base = f * frameSamples16k
-                for (i in 0 until frameSamples16k) {
-                    val s = -500.0 + 12.0 * rng.nextGaussian() + voiceWave[base + i] * scale
-                    buf.put(i, s.roundToInt().coerceIn(-32768, 32767).toShort())
-                }
-                val pcm24k = upsampler.feed(conditioner.process(raw))
-                val rms = RealtimeVoiceCall.pcmRms(pcm24k)
-                val nowMs = (f + 1) * 40L
-                if (activity.update(rms, pcm24k.size / 2, conditioner.lastFrameAutoGainScale, pcm24k)) {
-                    if (firstHitMs < 0L) firstHitMs = nowMs
-                    timer.speech()
-                }
-                if (timer.expired(busy = false, nowMs = nowMs)) {
-                    expired = true
-                }
+            val heard = listen(autoGain, 150) { f ->
+                frame({ i -> 12.0 * rng.nextGaussian() + if (f < 25) 0.0 else after * sound(i) }, f)
             }
-            assertTrue("overallRms=$overallRms must be detected before 5s (firstHit=$firstHitMs)", firstHitMs in 1L..2_500L)
-            assertFalse("overallRms=$overallRms must not expire 5s silence timer", expired)
+            val label = "$name at $after RMS autoGain=$autoGain"
+            assertNull(label, heard.app)
+            assertNull(label, heard.video)
+            assertEquals(label, 5_000L, heard.noSpeechAt)
         }
     }
 
-    @Test fun standardWakeMicInputPreservesFiveSecondNoSpeechAcrossAutoGainAmbientRises() {
-        val scenarios = listOf(
-            Triple("noise 12->75", 12.0 to 75.0, true),
-            Triple("noise 24->100", 24.0 to 100.0, true),
-            Triple("noise 24->60", 24.0 to 60.0, true),
-            Triple("noise 12->12", 12.0 to 12.0, true),
-            Triple("sine 23->93", 23.0 to 93.0, false),
-        )
-        for ((label, levels, isNoise) in scenarios) {
-            for (autoGain in listOf(false, true)) {
-                val conditioner = MicPcmConditioner(sampleRateHz = rate, autoGain = autoGain)
-                val upsampler = Pcm16To24()
-                val mic = MicInput(threshold = 0, collectStats = false)
-                mic.armWake(preRollBytes = 0)
-                val rng = java.util.Random(42L)
-                var pos = 0L
-                var noSpeechAtMs = -1L
-                for (f in 0 until 150) {
-                    val target = if (f < 25) levels.first else levels.second
-                    val raw = if (isNoise) noiseFrame16k(target, rng) else sineFrame16k(f, target)
-                    val pcm24k = upsampler.feed(conditioner.process(raw))
-                    val frame = mic.prepare(pcm24k, eof = false, now = f * 40L, autoGainScale = conditioner.lastFrameAutoGainScale)
-                    mic.sent(frame, eof = false, position = pos)
-                    pos += pcm24k.size
-                    if (noSpeechAtMs < 0L && mic.noSpeech) {
-                        noSpeechAtMs = (f + 1) * 40L
-                    }
-                }
-                assertEquals("$label autoGain=$autoGain must trigger no_speech at 5000 ms", 5_000L, noSpeechAtMs)
+    @Test fun quietSyllablesAreSpeechOnEveryPath() {
+        for ((room, voice) in listOf(12.0 to 55.0, 12.0 to 78.0, 12.0 to 135.0, 24.0 to 78.0, 24.0 to 99.0, 24.0 to 155.0, 70.0 to 150.0, 80.0 to 140.0)) {
+            val rng = java.util.Random(42L)
+            val heard = listen(autoGain = true, frames = 150) { f ->
+                frame({ i -> room * rng.nextGaussian() + if (f < 25) 0.0 else voice * speech(i - 25 * frameSamples16k) }, f)
             }
+            val label = "$voice RMS over $room"
+            assertTrue("$label app=${heard.app}", heard.app in 1_001L..2_500L)
+            assertTrue("$label video=${heard.video}", heard.video in 1_001L..2_500L)
+            assertNull("$label wake guard", heard.noSpeechAt)
         }
+    }
 
-        // Quiet far-field speech under autoGain clears the wake no_speech guard within 80 ms.
-        val conditioner = MicPcmConditioner(sampleRateHz = rate, autoGain = true)
+    @Test fun thePreRollDoesNotLendItsLastFramesToTheWakeGuard() {
         val upsampler = Pcm16To24()
-        val mic = MicInput(threshold = 0, collectStats = false)
-        mic.armWake(preRollBytes = 0)
-        var pos = 0L
-        for (f in 0 until 150) {
-            val raw = if (f in 25..28) sineFrame16k(f, 78.0, hz = 1000.0) else sineFrame16k(f, 12.0)
-            val pcm24k = upsampler.feed(conditioner.process(raw))
-            val frame = mic.prepare(pcm24k, eof = false, now = f * 40L, autoGainScale = conditioner.lastFrameAutoGainScale)
-            mic.sent(frame, eof = false, position = pos)
-            pos += pcm24k.size
+        val voiced = List(8) { f -> upsampler.feed(frame({ i -> 360.0 * speech(i + 640) }, f, dc = 0.0)) }
+        val silence = ByteArray(1920)
+        // 1 s of pre-roll, then [after] voiced frames, then silence.
+        fun noSpeechAt(beforeBoundary: Int, after: Int): Long? {
+            val mic = MicInput(threshold = 0, collectStats = false)
+            mic.armWake(preRollBytes = 48_000)
+            for (f in 0 until 160) {
+                val pcm = if (f in 25 - beforeBoundary until 25 + after) voiced[f - 25 + beforeBoundary] else silence
+                mic.sent(mic.prepare(pcm, eof = false, now = f * 40L, autoGainScale = 2.0), eof = false, position = f * 1920L)
+                if (mic.noSpeech) return (f - 24) * 40L
+            }
+            return null
         }
-        assertFalse("quiet speech under autoGain must clear no_speech", mic.noSpeech)
+        assertEquals(5_000L, noSpeechAt(beforeBoundary = 0, after = 1))
+        assertEquals(5_000L, noSpeechAt(beforeBoundary = 1, after = 1))
+        assertEquals(5_000L, noSpeechAt(beforeBoundary = 5, after = 1))
+        assertNull(noSpeechAt(beforeBoundary = 0, after = 6))
     }
 }

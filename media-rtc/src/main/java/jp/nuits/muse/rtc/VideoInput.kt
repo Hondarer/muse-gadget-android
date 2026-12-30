@@ -2,6 +2,7 @@ package jp.nuits.muse.rtc
 
 import jp.nuits.muse.protocol.MicInput
 import jp.nuits.muse.protocol.SpeechActivity
+import jp.nuits.muse.protocol.SpeechEvidence
 import jp.nuits.muse.protocol.RealtimeVoiceCall
 import jp.nuits.muse.protocol.VoicePcmSource
 import jp.nuits.muse.protocol.monotonicMs
@@ -73,10 +74,7 @@ internal class VideoInput(threshold: Int) {
                 sampleRateHz = 48000,
             )
             if (frame.active) onActive()
-            level(
-                frame.rms,
-                activity.update(frame.rms, filled / 4, effectiveScale, pcmCopy, sampleRateHz = 48000),
-            ) // 48 kHz PCM16 to 24 kHz samples
+            level(frame.rms, activity.update(frame.evidence))
             pace(frame.pcm)
             mic.sent(frame)
         }
@@ -85,7 +83,7 @@ internal class VideoInput(threshold: Int) {
             currentCoroutineContext().ensureActive()
             val pcm = source.nextFrame() ?: break
             require(pcm.size in 2..RealtimeVoiceCall.FRAME_BYTES && pcm.size % 2 == 0) { "Expected a 24 kHz PCM16 frame" }
-            val scale = SpeechActivity.normalizeScale(source.autoGainScale)
+            val scale = SpeechEvidence.normalizeScale(source.autoGainScale)
             lastScale = scale
             val invScaleSq = 1.0 / (scale * scale)
             val upsampled = upsampler.feed(pcm)

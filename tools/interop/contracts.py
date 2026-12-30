@@ -38,7 +38,7 @@ FEATURES = [
     ("service cli doctor",
      "service doctor doctor_output token_rotation",
      "GadgetService ServiceEvent RotationGate AuthRejectionGate checkCredentials diagnose",
-     "verify_linux rotateAtThreeHoursAndWaitFiveMinutesAfterRejection stopAndCancellationWaitAtMostEightSecondsForSave refusedAfterInterruptedRotationKeepsOnlyANote reconnectWakeAndOwnerChangesRevokeOldSessions slowTeardownAfterUnpairedNotificationPreservesUnpairedDisconnectOutcome"),
+     "verify_linux rotateAtThreeHoursAndWaitFiveMinutesAfterRejection stopAndCancellationWaitAtMostEightSecondsForSave refusedAfterInterruptedRotationKeepsOnlyANote reconnectWakeAndOwnerChangesRevokeOldSessions slowTeardownAfterUnpairedNotificationPreservesUnpairedDisconnectOutcome unpairingRevokesTokensRotatedWhileConnectedButNeverAnotherOwner"),
     ("device_guide commands executor",
      "command_guard commands executor",
      "Command CommandDispatcher DeviceDescription CommandSlots deviceHealth",
@@ -54,7 +54,7 @@ FEATURES = [
     ("voice_call voice_gate",
      "voice_call voice_cli voice_endpointing voice_events voice_gate voice_input_fence voice_lifecycle voice_lineage voice_quiet_input voice_startup voice_transport",
      "RealtimeVoiceCall ReplyGate VoiceCallEvent VoiceTurns VoicePlayback withCallSession CallAdmission isEndCallAcknowledged",
-     "verify_voice retryRequiresStrictAcknowledgement handlesEverySplitIncludingMultibyteAndCrLf aliasesSettleInOrderWithoutRemovingNewerWork onlyCurrentProviderWordsAndAudioSurviveReplacement deviceOutputAndInputLatencyExtendHalfDuplexGateFlushAndDrain callsRequireOneExactMatchEvenWhenVmHasOnlyUrl"),
+     "verify_voice retryRequiresStrictAcknowledgement handlesEverySplitIncludingMultibyteAndCrLf aliasesSettleInOrderWithoutRemovingNewerWork aResponseAnnouncedBeforeItsTurnStillCompletesIt onlyCurrentProviderWordsAndAudioSurviveReplacement deviceOutputAndInputLatencyExtendHalfDuplexGateFlushAndDrain callsRequireOneExactMatchEvenWhenVmHasOnlyUrl"),
     ("voice_audio",
      "voice_audio",
      "VoicePcmSource VoicePcmSink AndroidPcm24kTrack AndroidMic24kCapture CapturedPcmFrame MicPcmConditioner WavAudio MicInput checkAudio",
@@ -65,9 +65,9 @@ FEATURES = [
      "autoGainBoostsQuietFarFieldSpeechWhileKeepingIdleNoiseBelowActivityGate "
      "sustainedAmbientElevationRelevelsAfterHoldAndTapImpulseRecoversWithinSettle "
      "lastFrameAutoGainScaleTracksEffectivePerFrameBoostDuringMidFrameDucking "
-     "autoGainScalingSeparatesAmbientRisesFromSpeechTimeoutWhileDetectingQuietSpeech "
-     "quietSyllableModulatedVoicedSpeechAvoidsFiveSecondSilenceExpiry "
-     "standardWakeMicInputPreservesFiveSecondNoSpeechAcrossAutoGainAmbientRises "
+     "roomNoiseNeverClearsTheWakeGuardWithOrWithoutAutomaticGain steadyTonesBuzzesAndBeepsAreNotSpeechAtAnyPitch "
+     "quietSyllablesAreSpeechOnEveryPath thePreRollDoesNotLendItsLastFramesToTheWakeGuard "
+     "captureEndIsFixedAtTheReadAndUnknownForUntimedBacklog "
      "captureDefersMicrophoneProbeAndAudioRecordUntilFirstRead"),
     ("rtc video_call voice_video",
      "rtc_media_dns rtc_rtp rtc_srtp video_call",
@@ -75,7 +75,7 @@ FEATURES = [
      "rtcJoinAndStunAndH264DepacketizerWork rtpRejectsMalformedExtensionAndPaddingAndStapADropsWholeUnit mediaDnsFallbackUsesAdvertisedAddressesAndFailsWithoutThem "
      "advertisedIceCanWinWhileDnsIsBlocked stalledDnsCannotExtendIceTimeout dnsAndJoinStartOnlyOnePathPerAddress tcpLossDuringIceSetupCannotReturnADeadPath "
      "exerciseVideo verify_official_video oneBrokenSinkDoesNotStopOthers finitePcmDoesNotLoseASampleAndContinuesAfterEof videoRetainsQuietAudioAfterSentSpeech "
-     "videoInputAutoGainSpeechDetectionIsInvariantToInputSplitting videoPlaybackRemainsActiveWhileLastAudibleFrameIsBeingWritten"),
+     "videoInputAutoGainSpeechDetectionIsInvariantToInputSplitting videoPlaybackRemainsActiveWhileLastAudibleFrameIsBeingWritten aWriteCompletingDuringTheCheckKeepsPlaybackActive"),
     ("wakeword wakeword_input wakeword_check",
      "wakeword_catch_up wakeword_check wakeword_cli wakeword_esp32_sync wakeword_input wakeword_setup",
      "WakeWordDetector WakeWordInput PreRollFrameBuffer BufferedPcmFrame listenForCalls selfCheck",

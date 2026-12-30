@@ -57,7 +57,8 @@ class GadgetService(
     private var lastRefresh: Long? = null
     private var warned = false
     private var wake: Job? = null
-    @Volatile private var rejected: SavedPairing? = null
+    // The owner, not the record: a token rotated while connected belongs to the same pairing.
+    @Volatile private var rejected: String? = null
     @Volatile private var rejectedHold = false
     @Volatile private var current: LinkSession? = null
     val session: LinkSession? get() = current?.takeIf { !stopped.isCompleted && it.isRegistered }
@@ -126,11 +127,11 @@ class GadgetService(
                 val pairingStatus = store.pairingState()
                 if (pairingStatus.state == SavedPairingState.REJECTED) {
                     val bad = pairingStatus.pairing
-                    if (bad != null && bad != rejected) {
-                        rejected = bad
+                    if (bad != null && bad.pairingId != rejected) {
+                        rejected = bad.pairingId
                         rejectedHold = false
                     }
-                    if (bad != null) runCatching { store.reject(bad, hold = rejectedHold) }
+                    if (bad != null) runCatching { store.rejectOwner(bad.pairingId, hold = rejectedHold) }
                     onEvent(ServiceEvent.Unpaired)
                     waitForRetry(30_000, null)
                     continue
@@ -148,8 +149,8 @@ class GadgetService(
                     continue
                 }
                 if (rejected != null) {
-                    if (pairing == rejected) {
-                        runCatching { store.reject(pairing, hold = rejectedHold) }
+                    if (pairing.pairingId == rejected) {
+                        runCatching { store.rejectOwner(pairing.pairingId, hold = rejectedHold) }
                         onEvent(ServiceEvent.Unpaired)
                         waitForRetry(30_000, null)
                         continue
@@ -202,10 +203,10 @@ class GadgetService(
                 if (healthy) backoff.reset()
                 when (outcome) {
                     LinkOutcome.UNPAIRED -> {
-                        if (rejected != fresh) {
-                            rejected = fresh
+                        if (rejected != owner) {
+                            rejected = owner
                             rejectedHold = false
-                            runCatching { store.reject(fresh, hold = false) }
+                            runCatching { store.rejectOwner(owner, hold = false) }
                         }
                         continue
                     }
@@ -239,9 +240,9 @@ class GadgetService(
             },
             onUnpaired = {
                 unpaired.set(true)
-                rejected = pairing
+                rejected = pairing.pairingId
                 rejectedHold = false
-                runCatching { store.reject(pairing, hold = false) }
+                runCatching { store.rejectOwner(pairing.pairingId, hold = false) }
             },
         )
         current = link

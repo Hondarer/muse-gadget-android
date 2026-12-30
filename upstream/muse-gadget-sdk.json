@@ -1,9 +1,9 @@
 {
   "repo": "https://github.com/meta/muse-gadget-sdk.git",
   "branch": "main",
-  "baselineCommit": "5ea5d93a6bb806693a5e9c4bc3d35110805e7e34",
-  "baselineCommitDate": "2026-12-29T18:29:17-08:00",
-  "baselineSubject": "linux: distinguish cursor positions across spaces in wrapped chat input (#1008)",
+  "baselineCommit": "ddc1e8f274558e37625eaba460b4e3e98992bd5c",
+  "baselineCommitDate": "2026-12-29T20:52:06-08:00",
+  "baselineSubject": "esp32: store the Noto Sans SC caption font with LVGL font compression (#1011)",
   "scopeRules": [
     {
       "patterns": [

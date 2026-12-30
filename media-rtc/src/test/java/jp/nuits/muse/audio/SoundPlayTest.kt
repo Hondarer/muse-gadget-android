@@ -39,4 +39,14 @@ class SoundPlayTest {
         assertFalse(guard.isActive(fakePlayer, nowElapsedMs = 4_010L))
         assertThrows(IllegalArgumentException::class.java) { PlaybackEchoGuard(-1L) }
     }
+
+    @Test fun audioCapturedDuringASoundIsSuppressedHoweverLateItIsRead() {
+        val guard = PlaybackEchoGuard(echoTailMs = 220L)
+        guard.isActive(busy = true, nowElapsedMs = 1_000L) // The sound ends here; its tail lasts until 1,220.
+        assertFalse(guard.isActive(player = null, nowElapsedMs = 1_250L))
+        // Read at 1,250 with 300 ms latency: captured 910..950, while the sound still played.
+        assertTrue(guard.overlaps(null, captureStartElapsedMs = 910L, nowElapsedMs = 1_250L))
+        assertTrue(guard.overlaps(null, captureStartElapsedMs = 1_219L, nowElapsedMs = 1_560L))
+        assertFalse(guard.overlaps(null, captureStartElapsedMs = 1_220L, nowElapsedMs = 1_560L))
+    }
 }
