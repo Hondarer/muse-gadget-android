@@ -178,6 +178,12 @@ class VoicePlaybackTest {
         assertEquals(960L, input.stats.mutedSamples)
         assertEquals(1L, input.stats.belowThresholdFrames)
         assertEquals(0.5, input.stats.mutedFraction, 0.0)
+        assertEquals(0L, input.stats.gatedSamples)
+        input.gated(sound.copyOf(480), eof = false)
+        input.gated(quiet, eof = true)
+        assertEquals(1920L, input.stats.sentSamples)
+        assertEquals(240L, input.stats.gatedSamples)
+        assertEquals(0.01, input.stats.gatedSeconds, 0.0)
     }
 
     @Test fun deviceOutputAndInputLatencyExtendHalfDuplexGateFlushAndDrain() = kotlinx.coroutines.runBlocking {

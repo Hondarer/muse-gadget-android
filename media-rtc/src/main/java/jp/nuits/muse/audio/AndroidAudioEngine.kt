@@ -18,6 +18,8 @@ import jp.nuits.muse.rtc.Pcm16To24
 import jp.nuits.muse.rtc.Pcm24To48Upsampler
 import jp.nuits.muse.rtc.Pcm48To24Downsampler
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.IOException
 
@@ -226,14 +228,17 @@ class CapturedPcmFrame(
     val pcm24k: ByteArray,
     val nativePcm: ByteArray,
     val nativeSampleRate: Int,
+    val autoGainScale: Double = 1.0,
 )
 
 /**
- * Start capture on the first read, so VM lookup and admission cannot queue pre-call audio.
+ * Start capture on the first read, so VM lookup and admission cannot queue pre-call audio or
+ * activate the microphone before reading begins.
  *
  * @param deviceRate the rate the microphone is opened at (`16000`, `24000`, or `48000`), or `null`
- *   (the default) to detect the microphone's native rate automatically via [nativeInputRate] and
- *   [captureRateFor] so Android's capture path does not apply linear-interpolation resampling.
+ *   (the default) to detect the microphone's native rate automatically on the first read via
+ *   [nativeInputRate] and [captureRateFor] so Android's capture path does not apply
+ *   linear-interpolation resampling.
  * @param inputLatencyMs a known delay from the microphone to [nextFrame]. Null (the default)
  *   measures it from AudioRecord timestamps, and uses 0 until the device reports one.
  * @param audioSource the [MediaRecorder.AudioSource] passed to [AudioRecord] (defaults to
@@ -254,32 +259,62 @@ class AndroidMic24kCapture(
     val highPassHz: Double = MicPcmConditioner.DEFAULT_HIGH_PASS_HZ,
     val autoGain: Boolean = true,
 ) : VoicePcmSource, java.io.Closeable {
+    private val requestedDeviceRate: Int? = deviceRate
     private val fixedInputLatencyMs: Long? = inputLatencyMs
-    val deviceRate: Int
+
+    @Volatile
+    private var resolvedDeviceRate: Int? = deviceRate
+
+    /**
+     * Active capture sample rate (`16000`, `24000`, or `48000`), or `null` before the first read
+     * when [deviceRate] was omitted for lazy native-rate detection.
+     */
+    val deviceRate: Int?
+        get() = resolvedDeviceRate
+
+    @Volatile
+    private var configuredGainDb: Double = gainDb
+
+    internal var probeNativeRate: () -> Int? = { nativeInputRate(audioSource) }
 
     init {
         require(deviceRate == null || deviceRate == 16000 || deviceRate == 24000 || deviceRate == 48000)
         require(fixedInputLatencyMs == null || fixedInputLatencyMs in 0L..RealtimeVoiceCall.MAX_DEVICE_LATENCY_MS)
-        this.deviceRate = resolveDeviceRate(deviceRate) { nativeInputRate(audioSource) }
+        MicPcmConditioner.validateHighPassHz(highPassHz)
+        MicPcmConditioner.validateGainDb(gainDb)
     }
 
-    private val conditioner = MicPcmConditioner(
-        sampleRateHz = this.deviceRate,
-        highPassHz = highPassHz,
-        gainDb = gainDb,
-        autoGain = autoGain,
+    private class CaptureSession(
+        val rate: Int,
+        val record: AudioRecord,
+        val conditioner: MicPcmConditioner,
+        val readBytes: Int,
+        val decimator: Pcm48To24Downsampler?,
+        val upsampler: Pcm16To24?,
     )
 
-    /** Manual software microphone gain in dB, mutable while capture is running. */
+    private val startMutex = Mutex()
+    @Volatile
+    private var activeSession: CaptureSession? = null
+    private var closed = false
+
+    /** Manual software microphone gain in dB, mutable before or while capture is running. */
     var gainDb: Double
-        get() = conditioner.gainDb
+        get() = activeSession?.conditioner?.gainDb ?: configuredGainDb
         set(value) {
-            conditioner.gainDb = value
+            MicPcmConditioner.validateGainDb(value)
+            synchronized(this) {
+                configuredGainDb = value
+                activeSession?.conditioner?.gainDb = value
+            }
         }
 
     /** Total currently applied software gain in dB (manual [gainDb] plus live [autoGain] boost). */
     val appliedGainDb: Double
-        get() = conditioner.appliedGainDb
+        get() = activeSession?.conditioner?.appliedGainDb ?: configuredGainDb
+
+    override val autoGainScale: Double
+        get() = activeSession?.conditioner?.autoGainScale ?: 1.0
 
     private val latency = LatencyMeter(fallbackMs = 0L)
     private val stamp = AudioTimestamp()
@@ -290,52 +325,95 @@ class AndroidMic24kCapture(
         get() = fixedInputLatencyMs ?: latency.value { measureInputLatency() }
 
     private fun measureInputLatency(): Long? = synchronized(this) {
-        if (closed || !started) return null
-        if (record.getTimestamp(stamp, AudioTimestamp.TIMEBASE_MONOTONIC) != AudioRecord.SUCCESS) return null
-        val capturedAt = stamp.nanoTime + (framesRead - stamp.framePosition) * 1_000_000_000 / deviceRate
+        val session = activeSession
+        if (closed || session == null) return null
+        if (session.record.getTimestamp(stamp, AudioTimestamp.TIMEBASE_MONOTONIC) != AudioRecord.SUCCESS) return null
+        val capturedAt = stamp.nanoTime + (framesRead - stamp.framePosition) * 1_000_000_000 / session.rate
         ((System.nanoTime() - capturedAt) / 1_000_000).takeIf { it >= 0 }
     }
 
     override val realtime = true
-    /** Bytes read per 40 ms frame at [deviceRate]. */
-    private val readBytes = FRAME * this.deviceRate / 24000
-    private val decimator = if (this.deviceRate == 48000) Pcm48To24Downsampler() else null
-    private val upsampler = if (this.deviceRate == 16000) Pcm16To24() else null
-    private val minBuf = AudioRecord.getMinBufferSize(this.deviceRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+
     @SuppressLint("MissingPermission")
-    private val record = AudioRecord(
-        audioSource, this.deviceRate, AudioFormat.CHANNEL_IN_MONO,
-        AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf, QUEUE * this.deviceRate / 24000),
-    ).apply {
-        if (state != AudioRecord.STATE_INITIALIZED) {
-            release()
-            throw IOException("AudioRecord initialization failed")
+    private suspend fun openOrGetSession(): CaptureSession {
+        synchronized(this) {
+            check(!closed)
+            activeSession?.let { return it }
+        }
+        return startMutex.withLock {
+            synchronized(this) {
+                check(!closed)
+                activeSession?.let { return@withLock it }
+            }
+            val rate = resolveDeviceRate(requestedDeviceRate, probeNativeRate)
+            synchronized(this) { check(!closed) }
+            val minBuf = AudioRecord.getMinBufferSize(
+                rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
+            )
+            val rec = AudioRecord(
+                audioSource, rate, AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf, QUEUE * rate / 24000),
+            )
+            if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                rec.release()
+                throw IOException("AudioRecord initialization failed")
+            }
+            var handedOff = false
+            try {
+                rec.startRecording()
+                synchronized(this) {
+                    check(!closed)
+                    val conditioner = MicPcmConditioner(
+                        sampleRateHz = rate,
+                        highPassHz = highPassHz,
+                        gainDb = configuredGainDb,
+                        autoGain = autoGain,
+                    )
+                    val created = CaptureSession(
+                        rate = rate,
+                        record = rec,
+                        conditioner = conditioner,
+                        readBytes = FRAME * rate / 24000,
+                        decimator = if (rate == 48000) Pcm48To24Downsampler() else null,
+                        upsampler = if (rate == 16000) Pcm16To24() else null,
+                    )
+                    resolvedDeviceRate = rate
+                    activeSession = created
+                    handedOff = true
+                    created
+                }
+            } finally {
+                if (!handedOff) {
+                    runCatching {
+                        if (rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) rec.stop()
+                    }
+                    rec.release()
+                }
+            }
         }
     }
-    private var started = false
-    private var closed = false
 
     /**
-     * Reads the next 40 ms frame, returning both the conditioned [deviceRate] PCM (for direct
+     * Reads the next 40 ms frame, returning both the conditioned native-rate PCM (for direct
      * 16/24/48 kHz wake-word detection) and the 24 kHz PCM for calls.
      */
     suspend fun nextCapturedFrame(): CapturedPcmFrame = withContext(Dispatchers.IO) {
-        synchronized(this@AndroidMic24kCapture) {
-            check(!closed)
-            if (!started) {
-                record.startRecording()
-                started = true
-            }
-        }
-        if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) throw IOException("Microphone stopped")
-        val frame = ByteArray(readBytes)
-        val count = record.read(frame, 0, frame.size, AudioRecord.READ_BLOCKING)
+        val session = openOrGetSession()
+        if (session.record.recordingState != AudioRecord.RECORDSTATE_RECORDING) throw IOException("Microphone stopped")
+        val frame = ByteArray(session.readBytes)
+        val count = session.record.read(frame, 0, frame.size, AudioRecord.READ_BLOCKING)
         if (count <= 0 || count % 2 != 0) throw IOException("AudioRecord read failed ($count)")
         framesRead += count / 2
         val nativeBytes = if (count == frame.size) frame else frame.copyOf(count)
-        conditioner.processInPlace(nativeBytes)
-        val pcm24k = decimator?.feed(nativeBytes) ?: upsampler?.feed(nativeBytes) ?: nativeBytes
-        CapturedPcmFrame(pcm24k = pcm24k, nativePcm = nativeBytes, nativeSampleRate = deviceRate)
+        session.conditioner.processInPlace(nativeBytes)
+        val gainScale = session.conditioner.autoGainScale
+        val pcm24k = session.decimator?.feed(nativeBytes) ?: session.upsampler?.feed(nativeBytes) ?: nativeBytes
+        CapturedPcmFrame(
+            pcm24k = pcm24k,
+            nativePcm = nativeBytes,
+            nativeSampleRate = session.rate,
+            autoGainScale = gainScale,
+        )
     }
 
     override suspend fun nextFrame(): ByteArray = nextCapturedFrame().pcm24k
@@ -344,7 +422,11 @@ class AndroidMic24kCapture(
     override fun close() {
         if (closed) return
         closed = true
-        try { if (started) record.stop() } finally { record.release() }
+        val session = activeSession
+        activeSession = null
+        if (session != null) {
+            try { session.record.stop() } finally { session.record.release() }
+        }
     }
 
     companion object {

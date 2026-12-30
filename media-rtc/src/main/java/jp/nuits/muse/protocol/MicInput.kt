@@ -7,8 +7,11 @@ class MicStats {
         internal set
     var belowThresholdFrames = 0L
         internal set
+    var gatedSamples = 0L
+        internal set
     val sentSeconds get() = sentSamples / 24000.0
     val mutedSeconds get() = mutedSamples / 24000.0
+    val gatedSeconds get() = gatedSamples / 24000.0
     val mutedFraction get() = if (sentSamples == 0L) 0.0 else mutedSamples.toDouble() / sentSamples
 }
 
@@ -46,6 +49,12 @@ internal class MicInput(
         val active = rms >= maxOf(300, threshold)
         val muted = eof || rms < threshold && lastSpeech?.let { now - it <= 400 } != true
         return Frame(if (muted && !eof) ByteArray(pcm.size) else pcm, rms, active, muted, now)
+    }
+
+    fun gated(pcm: ByteArray, eof: Boolean = false) {
+        if (!eof && stats != null) {
+            stats.gatedSamples += pcm.size / 2
+        }
     }
 
     fun sent(frame: Frame, eof: Boolean = false, position: Long = 0) {

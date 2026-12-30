@@ -1,9 +1,9 @@
 {
   "repo": "https://github.com/meta/muse-gadget-sdk.git",
   "branch": "main",
-  "baselineCommit": "8c9a9e54a29b590f8ce449c2b74312b3ff596267",
-  "baselineCommitDate": "2026-12-28T18:17:12-08:00",
-  "baselineSubject": "esp32: drop DOWNLOAD_EXTRACT_TIMESTAMP for CMake < 3.24 (#993)",
+  "baselineCommit": "b09e6df2566593e463a9181512e1d3314ec480c9",
+  "baselineCommitDate": "2026-12-29T12:08:32-08:00",
+  "baselineSubject": "linux: keep combining marks with their base when editing chat input (#1004)",
   "scopeRules": [
     {
       "patterns": [

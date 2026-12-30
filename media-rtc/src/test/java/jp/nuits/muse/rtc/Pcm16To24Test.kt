@@ -81,4 +81,41 @@ class Pcm16To24Test {
         assertEquals(24000, AndroidMic24kCapture.resolveDeviceRate(24000) { probed = true; 16000 })
         assertTrue(!probed)
     }
+
+    @Test fun captureDefersMicrophoneProbeAndAudioRecordUntilFirstRead() {
+        var probed = false
+        val capture = AndroidMic24kCapture().also {
+            it.probeNativeRate = {
+                probed = true
+                16000
+            }
+        }
+        assertTrue(!probed)
+        assertEquals(null, capture.deviceRate)
+        assertEquals(1.0, capture.autoGainScale, 0.0)
+        assertEquals(0.0, capture.gainDb, 0.0)
+        assertEquals(0L, capture.inputLatencyMs)
+        capture.gainDb = 6.0
+        assertEquals(6.0, capture.gainDb, 0.0)
+        assertEquals(6.0, capture.appliedGainDb, 0.0)
+        capture.close()
+        assertTrue(!probed)
+
+        val explicit = AndroidMic24kCapture(deviceRate = 16000)
+        assertEquals(16000, explicit.deviceRate)
+        explicit.close()
+
+        org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+            AndroidMic24kCapture(deviceRate = 44100)
+        }
+        org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+            AndroidMic24kCapture(gainDb = 40.0)
+        }
+        org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+            AndroidMic24kCapture(highPassHz = 900.0)
+        }
+        org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+            AndroidMic24kCapture(inputLatencyMs = -1L)
+        }
+    }
 }

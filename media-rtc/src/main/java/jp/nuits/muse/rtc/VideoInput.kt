@@ -53,7 +53,7 @@ internal class VideoInput(threshold: Int) {
             }
             val frame = mic.prepare(pending.copyOf(), eof = false, now = monotonicMs())
             if (frame.active) onActive()
-            level(frame.rms, activity.update(frame.rms, filled / 4)) // 48 kHz PCM16 to 24 kHz samples
+            level(frame.rms, activity.update(frame.rms, filled / 4, source.autoGainScale)) // 48 kHz PCM16 to 24 kHz samples
             pace(frame.pcm)
             mic.sent(frame)
         }

@@ -225,4 +225,30 @@ class MicPcmConditionerTest {
             mutedFrame.all { it == 0.toByte() })
         assertEquals(gainBeforeMute, modCond.appliedGainDb, 0.25)
     }
+
+    @Test fun sustainedAmbientElevationRelevelsAfterHoldAndTapImpulseRecoversWithinSettle() {
+        val rate = 16000
+        val cond = MicPcmConditioner(sampleRateHz = rate, highPassHz = 80.0, autoGain = true)
+        cond.process(sineWithDc(rate = rate, count = 9600, hz = 420.0, amp = 34.0)) // ~24 RMS -> ~+12 dB
+        val quietRoomScale = cond.autoGainScale
+        assertTrue("expected ~4x quiet-room autoGainScale, got $quietRoomScale", quietRoomScale > 3.5)
+
+        // Finger-tap spike (20 ms full-scale 32767 transient) followed by remaining 180 ms of 200 ms settle window:
+        // auto-gain recovers close to room sensitivity before the 3 s speech test begins.
+        val tap20ms = encode(ShortArray(320) { i -> if (i % 2 == 0) 32767 else -32767 })
+        cond.process(tap20ms)
+        cond.process(sineWithDc(rate = rate, count = 2880, hz = 420.0, amp = 34.0)) // 180 ms settle
+        assertTrue(
+            "expected recovery > 3.0x after 200 ms tap settle, got ${cond.autoGainScale}",
+            cond.autoGainScale > 3.0,
+        )
+
+        // Sustained > 2.5x ambient jump (e.g. fan turning on at ~78 RMS) holds during the initial 1.5 s speech guard,
+        // then smoothly re-levels back toward TARGET_NOISE_CEILING_RMS (~95 RMS) over the next few seconds.
+        val fanStep = sineWithDc(rate = rate, count = rate * 6, hz = 420.0, amp = 110.0)
+        val fanOut = decode(cond.process(fanStep))
+        val settledFanRms = rmsOf(fanOut, from = rate * 5, to = rate * 6)
+        assertTrue("sustained new ambient floor should settle back near ceiling (< 115), got $settledFanRms",
+            settledFanRms < 115.0)
+    }
 }

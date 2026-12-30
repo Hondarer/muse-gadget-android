@@ -526,34 +526,60 @@ class RealtimeVoiceCall(
             val start = position
             if (!eof) position += bytes.size
             if (realtime && !eof && synchronized(playback) { playback.gated }) {
+                mic.gated(bytes, eof)
                 activity.reset()
                 onEvent(VoiceCallEvent.AudioLevel(0, speaking = true))
                 yield()
                 continue
             }
-            while (ended || synchronized(playback) { playback.gated }) delay(FRAME_MS)
+            while (!ended && synchronized(playback) { playback.gated }) delay(FRAME_MS)
+            if (ended) awaitCancellation()
             val epoch = synchronized(playback) { playback.epoch }
             val frame = mic.prepare(bytes, eof, monotonicMs())
             synchronized(playback) {
                 if (frame.active) playback.active()
                 onEvent(VoiceCallEvent.AudioLevel(frame.rms, playback.speaking))
             }
-            if (activity.update(frame.rms, bytes.size / 2)) silenceTimer?.speech()
+            if (activity.update(frame.rms, bytes.size / 2, source.autoGainScale)) silenceTimer?.speech()
             if (eof || !live) delay(next - monotonicMs())
             yield()
-            if (ended || synchronized(playback) { epoch != playback.epoch || playback.gated }) continue
+            if (ended) awaitCancellation()
+            if (synchronized(playback) { epoch != playback.epoch }) {
+                mic.gated(bytes, eof)
+                continue
+            }
+            if (synchronized(playback) { playback.gated }) {
+                if (realtime && !eof) {
+                    mic.gated(bytes, eof)
+                    continue
+                }
+                while (!ended && synchronized(playback) { epoch == playback.epoch && playback.gated }) {
+                    delay(FRAME_MS)
+                }
+                if (ended) awaitCancellation()
+                if (synchronized(playback) { epoch != playback.epoch }) {
+                    mic.gated(bytes, eof)
+                    continue
+                }
+            }
             var started = 0L
+            var gatedByPlayback = false
             try {
                 send(JSONObject()
                     .put("type", "input_audio_buffer.append")
                     .put("audio", Base64.getEncoder().encodeToString(frame.pcm))
                     .put("send_timestamp_ms", System.currentTimeMillis())) {
                     synchronized(playback) {
-                        if (isInputStopped || ended || pastOverallLimit() || epoch != playback.epoch || playback.gated) throw Gated()
+                        if (isInputStopped || ended || pastOverallLimit()) throw Gated()
+                        if (epoch != playback.epoch || playback.gated) {
+                            gatedByPlayback = true
+                            throw Gated()
+                        }
                         started = monotonicMs()
                     }
                 }
             } catch (_: Gated) {
+                if (gatedByPlayback) mic.gated(bytes, eof)
                 continue
             }
             mic.sent(frame, eof, start)

@@ -42,30 +42,39 @@ class MicPcmConditioner(
         private const val DIGITAL_SILENCE_RMS = 0.5
         private const val SPEECH_GATE_RATIO = 2.5
         private const val NOISE_DOWN_ALPHA = 0.18
-        private const val NOISE_UP_AMBIENT_FACTOR = 1.006 // ~1.3 dB/s on steady ambient rise
+        private const val NOISE_UP_AMBIENT_FACTOR = 1.006 // ~2.6 dB/s on steady ambient rise
         private const val NOISE_UP_SPEECH_FACTOR = 1.0006 // ~0.26 dB/s hold independent of speech amplitude
+        private const val MAX_SPEECH_HOLD_WINDOWS = 75 // 1.5 s hold before treating sustained elevation as ambient
         private const val AUTO_RECOVERY_TAU_SEC = 0.12
         private const val SOFT_KNEE_AMPLITUDE = 26214.0 // ~80% full scale (-1.94 dBFS)
         private const val SOFT_HEADROOM = 32767.0 - SOFT_KNEE_AMPLITUDE
 
-        private fun dbToScale(db: Double): Double {
+        internal fun validateGainDb(db: Double) {
             require(db.isFinite() && db in MIN_GAIN_DB..MAX_GAIN_DB) {
                 "Mic gain must be between $MIN_GAIN_DB and $MAX_GAIN_DB dB"
             }
+        }
+
+        internal fun validateHighPassHz(highPassHz: Double, sampleRateHz: Int = 16000) {
+            require(sampleRateHz > 0) { "Sample rate must be positive" }
+            require(
+                highPassHz.isFinite() && (
+                    highPassHz == 0.0 ||
+                        (highPassHz in MIN_HIGH_PASS_HZ..MAX_HIGH_PASS_HZ && highPassHz < sampleRateHz / 2.0)
+                    )
+            ) {
+                "High-pass cutoff must be 0.0 (disabled) or in $MIN_HIGH_PASS_HZ..$MAX_HIGH_PASS_HZ Hz below Nyquist"
+            }
+        }
+
+        private fun dbToScale(db: Double): Double {
+            validateGainDb(db)
             return if (db == 0.0) 1.0 else 10.0.pow(db / 20.0)
         }
     }
 
     init {
-        require(sampleRateHz > 0) { "Sample rate must be positive" }
-        require(
-            highPassHz.isFinite() && (
-                highPassHz == 0.0 ||
-                    (highPassHz in MIN_HIGH_PASS_HZ..MAX_HIGH_PASS_HZ && highPassHz < sampleRateHz / 2.0)
-                )
-        ) {
-            "High-pass cutoff must be 0.0 (disabled) or in $MIN_HIGH_PASS_HZ..$MAX_HIGH_PASS_HZ Hz below Nyquist"
-        }
+        validateHighPassHz(highPassHz, sampleRateHz)
         require(maxAutoGainDb.isFinite() && maxAutoGainDb in 0.0..MAX_AUTO_GAIN_LIMIT_DB) {
             "Max auto gain must be between 0.0 and $MAX_AUTO_GAIN_LIMIT_DB dB"
         }
@@ -104,6 +113,10 @@ class MicPcmConditioner(
             gainScale = scale
         }
 
+    /** Live automatic preamp scale (`1.0` when [autoGain] is disabled or inactive). */
+    val autoGainScale: Double
+        get() = if (useAutoGain) publishedAutoScale else 1.0
+
     /** Total currently applied gain in dB (manual [gainDb] plus live [autoGain] boost). */
     val appliedGainDb: Double
         get() = currentGainDb + if (useAutoGain) 20.0 * log10(publishedAutoScale) else 0.0
@@ -119,6 +132,7 @@ class MicPcmConditioner(
     private var winCount = 0
     private var winSumSq = 0.0
     private var winTransitions = 0
+    private var speechHoldWindows = 0
     private var lastRawSample = 0.0
 
     init {
@@ -139,6 +153,7 @@ class MicPcmConditioner(
         winCount = 0
         winSumSq = 0.0
         winTransitions = 0
+        speechHoldWindows = 0
         lastRawSample = 0.0
     }
 
@@ -166,6 +181,7 @@ class MicPcmConditioner(
         var wCount = winCount
         var wSumSq = winSumSq
         var wTrans = winTransitions
+        var sHold = speechHoldWindows
         var prevRaw = lastRawSample
         val minActiveTransitions = maxOf(1, windowSamples / 16)
 
@@ -210,13 +226,18 @@ class MicPcmConditioner(
                         if (!noiseInitialized) {
                             noiseInitialized = true
                             noiseFloorRms = minOf(rms, TARGET_NOISE_CEILING_RMS)
+                            sHold = 0
                         } else if (rms < noiseFloorRms) {
                             noiseFloorRms += NOISE_DOWN_ALPHA * (rms - noiseFloorRms)
+                            sHold = 0
                         } else {
                             val upFactor = if (rms <= noiseFloorRms * SPEECH_GATE_RATIO) {
+                                sHold = 0
                                 NOISE_UP_AMBIENT_FACTOR
-                            } else {
+                            } else if (++sHold <= MAX_SPEECH_HOLD_WINDOWS) {
                                 NOISE_UP_SPEECH_FACTOR
+                            } else {
+                                NOISE_UP_AMBIENT_FACTOR
                             }
                             noiseFloorRms = minOf(rms, noiseFloorRms * upFactor)
                         }
@@ -254,6 +275,7 @@ class MicPcmConditioner(
             winCount = wCount
             winSumSq = wSumSq
             winTransitions = wTrans
+            speechHoldWindows = sHold
             lastRawSample = prevRaw
         }
     }
