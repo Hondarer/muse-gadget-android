@@ -10,7 +10,8 @@ internal class VoiceTurns(private val emit: (VoiceCallEvent) -> Unit) {
     private var completedResponse = false
     private var interrupted = false
     private val responses = mutableSetOf<String>()
-    private var anonymousResponses = 0
+    /** Open responses without an ID of their own, by submission, whichever input they answer. */
+    private val anonymousResponses = mutableListOf<String?>()
     private var inputItem: String? = null
     private val suppressedItems = LinkedHashSet<String>()
 
@@ -30,6 +31,7 @@ internal class VoiceTurns(private val emit: (VoiceCallEvent) -> Unit) {
     private var replyItem: String? = null
     private var replyResponse: String? = null
     private var openResponse: String? = null
+    private var openSubmission: String? = null
     private var unmarked = false
     var latestResponseId: String? = null
         private set
@@ -45,8 +47,14 @@ internal class VoiceTurns(private val emit: (VoiceCallEvent) -> Unit) {
         pendingHandoffs = false
         completedResponse = false
         responses.clear()
-        anonymousResponses = 0
+        // An earlier turn still being answered can finish later; its response must stay told apart.
+        anonymousResponses.retainAll { it != null && it !in settled }
     }
+
+    private fun itemOf(submission: String) = active[submission] ?: settled[submission]
+
+    /** A response that names no submission counts for the current input. */
+    private fun answersInput(submission: String?) = submission == null || itemOf(submission) == inputItem
 
     fun suppress(itemId: String?) {
         if (itemId == null) return
@@ -75,7 +83,7 @@ internal class VoiceTurns(private val emit: (VoiceCallEvent) -> Unit) {
         val turn = current ?: return null
         val turnActive = active.entries.any { (sub, item) -> item == turn.itemId && sub !in retired }
         if (interrupted || turnActive || pendingHandoffs || !completedResponse ||
-            responses.isNotEmpty() || anonymousResponses > 0 || !drained
+            responses.isNotEmpty() || anonymousResponses.any(::answersInput) || !drained
         ) {
             return null
         }
@@ -132,6 +140,10 @@ internal class VoiceTurns(private val emit: (VoiceCallEvent) -> Unit) {
                 replyItem = item
                 replyResponse = if (unmarked) openResponse else null
             }
+            // Its response was announced first: the order must not change when the reply is over.
+            if (awaitingReply && item == replyItem && id == openSubmission && openResponse != null) {
+                replyResponse = openResponse
+            }
         }
         val first = !isSuppressed && item !in active.values && item !in settled.values
         active[id] = item
@@ -139,6 +151,7 @@ internal class VoiceTurns(private val emit: (VoiceCallEvent) -> Unit) {
         val early = earlyResponses.filter { it.submission == id }
         earlyResponses.removeAll(early)
         if (!isSuppressed && item == inputItem) early.forEach(::adopt)
+        else early.forEach { if (it.id == null && !it.done) trackAnonymous(id) }
         if (first && listener != null && item == inputItem) {
             val turn = VoiceTurn(item, id)
             current = turn
@@ -151,9 +164,29 @@ internal class VoiceTurns(private val emit: (VoiceCallEvent) -> Unit) {
         when {
             response.interrupted -> interrupted = true
             response.done -> completedResponse = true
-            response.id == null -> anonymousResponses++
+            response.id == null -> trackAnonymous(response.submission)
             else -> responses.add(response.id)
         }
+    }
+
+    private fun trackAnonymous(submission: String?) {
+        check(responses.size + anonymousResponses.size < 1024)
+        anonymousResponses.add(submission)
+    }
+
+    /**
+     * Closes the response a done event without an ID means. Returns true when it answered the current
+     * input. When the event names no submission either, another input's response is taken to be the
+     * one that ended, so this input completes only after its own has.
+     */
+    private fun finishAnonymous(submission: String?): Boolean {
+        var at = anonymousResponses.indexOf(submission)
+        if (at < 0) at = if (submission != null) {
+            if (answersInput(submission)) anonymousResponses.indexOf(null) else -1
+        } else {
+            anonymousResponses.indexOfFirst { !answersInput(it) }.takeIf { it >= 0 } ?: anonymousResponses.indices.firstOrNull() ?: -1
+        }
+        return at >= 0 && answersInput(anonymousResponses.removeAt(at))
     }
 
     private fun settle(id: String): Boolean {
@@ -188,10 +221,10 @@ internal class VoiceTurns(private val emit: (VoiceCallEvent) -> Unit) {
     fun response(kind: String, response: JSONObject?) {
         val id = ReplyGate.identifier(response?.opt("id"))
         val submission = ReplyGate.identifier(response?.opt("submission_message_id"))
-        val submissionItem = submission?.let { active[it] ?: settled[it] }
+        val submissionItem = submission?.let(::itemOf)
         val early = if (kind == "response.created") null else earlyResponses.firstOrNull {
             !it.done && it.id == id &&
-                (id != null || it.submission == submission || submission == null && anonymousResponses == 0)
+                (id != null || it.submission == submission || submission == null && anonymousResponses.isEmpty())
         }
         if (listener != null && kind == "response.created" && submission != null && submissionItem == null) {
             if (earlyResponses.size >= ReplyGate.MAX_IDS) earlyResponses.removeFirst()
@@ -199,20 +232,16 @@ internal class VoiceTurns(private val emit: (VoiceCallEvent) -> Unit) {
         } else if (early != null) {
             early.done = true
             early.interrupted = !completed(response)
-        } else if (listener != null && inputItem != null) {
-            val matches = submission == null || submissionItem == inputItem
-            if (kind == "response.created" && matches) {
-                check(responses.size + anonymousResponses < 1024)
-                if (id == null) anonymousResponses++ else responses.add(id)
-            } else if (kind != "response.created") {
-                val matched = if (id == null) {
-                    if (anonymousResponses > 0) {
-                        anonymousResponses--
-                        true
-                    } else false
-                } else {
-                    responses.remove(id)
+        } else if (listener != null) {
+            if (kind == "response.created") {
+                if (id == null) {
+                    if (inputItem != null || submission != null) trackAnonymous(submission)
+                } else if (inputItem != null && answersInput(submission)) {
+                    check(responses.size + anonymousResponses.size < 1024)
+                    responses.add(id)
                 }
+            } else {
+                val matched = if (id == null) finishAnonymous(submission) else responses.remove(id)
                 if (matched) {
                     if (completed(response)) completedResponse = true else interrupted = true
                 }
@@ -221,6 +250,7 @@ internal class VoiceTurns(private val emit: (VoiceCallEvent) -> Unit) {
         if (kind == "response.created") {
             latestResponseId = id
             openResponse = id
+            openSubmission = submission
             unmarked = submission == null
             if (awaitingReply && id != null &&
                 (submission == null || submission !in retired && active[submission] == replyItem)) {

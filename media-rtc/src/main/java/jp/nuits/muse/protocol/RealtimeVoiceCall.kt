@@ -541,7 +541,7 @@ class RealtimeVoiceCall(
                 if (frame.active) playback.active()
                 onEvent(VoiceCallEvent.AudioLevel(frame.rms, playback.speaking))
             }
-            if (activity.update(frame.evidence)) {
+            if (activity.update(frame.unboosted24k)) {
                 silenceTimer?.speech()
             }
             if (eof || !live) delay(next - monotonicMs())

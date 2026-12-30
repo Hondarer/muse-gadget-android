@@ -41,4 +41,21 @@ class LatencyMeterTest {
         assertNull(captureEndMs(timestampMs = null, fixedLatencyMs = null, readEndMs = 990L, blockedMs = 14L))
         assertNull(captureEndMs(timestampMs = 0L, fixedLatencyMs = null, readEndMs = 60_000L, blockedMs = 0L))
     }
+
+    @Test fun backlogWithoutATimestampStaysOldUntilTheReaderHasCaughtUp() {
+        val clock = CaptureClock(startedMs = 700L)
+        // Nothing is known yet: the first frames can be as old as the recording.
+        assertEquals(700L, clock.earliestStart(endMs = null, durationMs = 40L))
+        assertEquals(740L, clock.earliestStart(endMs = null, durationMs = 40L))
+        // A known end corrects it, and unknown frames continue from there.
+        assertEquals(920L, clock.earliestStart(endMs = 960L, durationMs = 40L))
+        val guard = PlaybackEchoGuard(220L)
+        guard.isActive(busy = true, nowElapsedMs = 1_000L) // The sound was last heard playing at 1,000 ms.
+        val excluded = List(8) { guard.overlaps(null, clock.earliestStart(null, 40L), nowElapsedMs = 1_280L) }
+        assertEquals(List(7) { true } + false, excluded) // 960..1,200 may hold the sound or its echo.
+        // Reading live again gives an end, and audio after the echo passes at once.
+        assertEquals(1_300L, clock.earliestStart(endMs = 1_340L, durationMs = 40L))
+        assertEquals(1_300L, CapturedPcmFrame(ByteArray(1920), ByteArray(1280), 16_000, captureEndElapsedMs = 1_340L).earliestStartElapsedMs)
+        assertNull(CapturedPcmFrame(ByteArray(1920), ByteArray(1280), 16_000).earliestStartElapsedMs)
+    }
 }

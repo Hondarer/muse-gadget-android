@@ -99,12 +99,16 @@ class VideoStreamTest {
 
     @Test fun videoCountsQuietSpeechOnlyAfter80ms() {
         val speech = mutableListOf<Boolean>()
-        val rng = java.util.Random(42L)
-        fun noise() = ByteArray(1920).also {
+        // 80 ms of a voice whose pitch rises from 200 to 224 Hz.
+        fun voice(frame: Int) = ByteArray(1920).also {
             java.nio.ByteBuffer.wrap(it).order(java.nio.ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-                .put(ShortArray(960) { (200 * rng.nextGaussian()).toInt().toShort() })
+                .put(ShortArray(960) { i ->
+                    val t = (frame * 960 + i) / 24_000.0
+                    val phase = 2.0 * Math.PI * (200.0 * t + 150.0 * t * t)
+                    (1..8).sumOf { h -> 60.0 * kotlin.math.sin(h * phase) }.toInt().toShort()
+                })
         }
-        frames(true, 0, 0, noise(), noise()) { speech.add(it) }
+        frames(true, 0, 0, voice(0), voice(1)) { speech.add(it) }
         assertEquals(listOf(false, false, false, true), speech)
     }
 
@@ -277,6 +281,58 @@ class VideoStreamTest {
             playJob.cancel()
             playJob.join()
             assertTrue(active)
+        }
+    }
+
+    @Test fun aWriteThatBeganBeforeABargeInDoesNotRestorePlayback() = runBlocking {
+        val link = jp.nuits.muse.protocol.LinkSession(
+            "localhost", "vm", "tok",
+            jp.nuits.muse.protocol.DeviceDescription("gadget-112233", "Test", "1"),
+        )
+        val sinkH264 = object : VideoH264Sink {
+            override val needsKeyframe = false
+            override fun writeUnit(accessUnit: ByteArray, size: Pair<Int, Int>?) {}
+        }
+        // The caller interrupts before the write reaches the device, or while its latency is read.
+        for (duringWrite in listOf(true, false)) {
+            val speaking = mutableListOf<Boolean>()
+            val call = RealtimeVideoCall(link, "gadget-112233", sinkH264, onEvent = {
+                if (it is VideoCallEvent.AudioLevel) speaking += it.speaking
+            })
+            val audioSink = object : jp.nuits.muse.protocol.VoicePcmSink {
+                var interrupt = true
+                override val queueCapacityBytes = 1920 * 8
+                override var queuedBytes = 0
+                override fun writePcm(pcm: ByteArray): Int {
+                    if (interrupt && duringWrite) bargeIn()
+                    queuedBytes += pcm.size
+                    return queuedBytes
+                }
+                override fun flushPcm() = queuedBytes.also { queuedBytes = 0 }
+                override val outputLatencyMs: Long
+                    get() {
+                        if (interrupt && !duringWrite) bargeIn()
+                        return 0L
+                    }
+                private fun bargeIn() {
+                    interrupt = false
+                    runBlocking { call.bargeIn() }
+                }
+            }
+            RealtimeVideoCall::class.java.getDeclaredField("sinkRef").apply { isAccessible = true }.set(call, audioSink)
+            val audible48k = ByteArray(3840) { if (it % 2 == 0) 0 else 20 }
+            call.onInboundAudio48k(audible48k)
+            val playJob = launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { call.play(audioSink, live = true) }
+            val label = "duringWrite=$duringWrite"
+            assertFalse(label, call.isPlaybackActive(jp.nuits.muse.protocol.monotonicMs()))
+            assertEquals(label, 0, audioSink.queuedBytes)
+            assertEquals(label, listOf(false), speaking)
+            // The next reply plays as usual.
+            call.onInboundAudio48k(audible48k)
+            kotlinx.coroutines.withTimeout(2_000L) { while (speaking.last() != true) kotlinx.coroutines.delay(5L) }
+            assertTrue(label, call.isPlaybackActive(jp.nuits.muse.protocol.monotonicMs()))
+            playJob.cancel()
+            playJob.join()
         }
     }
 

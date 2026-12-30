@@ -228,6 +228,10 @@ internal fun writeAll(
  * [captureEndElapsedMs] is when the last sample was recorded, on the `SystemClock.elapsedRealtime`
  * clock. It is fixed at the read, so later delays do not make old audio look new. Null when the
  * device reports no timestamp and the frame was already waiting in the recording buffer.
+ *
+ * [earliestStartElapsedMs] is never null once captured: no sample is older than this. While the end
+ * is unknown it continues from the previous frame, so a reader catching up with the buffer can keep
+ * excluding what may have been recorded during a sound. It is the start time once the end is known.
  */
 class CapturedPcmFrame(
     val pcm24k: ByteArray,
@@ -235,7 +239,22 @@ class CapturedPcmFrame(
     val nativeSampleRate: Int,
     val autoGainScale: Double = 1.0,
     val captureEndElapsedMs: Long? = null,
+    val earliestStartElapsedMs: Long? = captureEndElapsedMs?.let {
+        it - pcm24k.size.toLong() * 1000 / (RealtimeVoiceCall.SAMPLE_RATE * 2)
+    },
 )
+
+/** Follows a recording from [startedMs]: frames are contiguous, so each starts no earlier than the last one ended. */
+internal class CaptureClock(startedMs: Long) {
+    private var earliestNextMs = startedMs
+
+    /** [endMs] is the known end of the next frame, or null. Returns the earliest time it can have started. */
+    fun earliestStart(endMs: Long?, durationMs: Long): Long {
+        val start = endMs?.minus(durationMs) ?: earliestNextMs
+        earliestNextMs = start + durationMs
+        return start
+    }
+}
 
 // A read that waited at least this long emptied the buffer, so its frame ended as it returned.
 private const val LIVE_READ_MS = 15L
@@ -312,6 +331,7 @@ class AndroidMic24kCapture(
         val readBytes: Int,
         val decimator: Pcm48To24Downsampler?,
         val upsampler: Pcm16To24?,
+        val clock: CaptureClock,
     )
 
     private val startMutex = Mutex()
@@ -387,6 +407,7 @@ class AndroidMic24kCapture(
             }
             var handedOff = false
             try {
+                val startedMs = SystemClock.elapsedRealtime()
                 rec.startRecording()
                 synchronized(this) {
                     check(!closed)
@@ -403,6 +424,7 @@ class AndroidMic24kCapture(
                         readBytes = FRAME * rate / 24000,
                         decimator = if (rate == 48000) Pcm48To24Downsampler() else null,
                         upsampler = if (rate == 16000) Pcm16To24() else null,
+                        clock = CaptureClock(startedMs),
                     )
                     resolvedDeviceRate = rate
                     activeSession = created
@@ -445,6 +467,7 @@ class AndroidMic24kCapture(
             nativeSampleRate = session.rate,
             autoGainScale = gainScale,
             captureEndElapsedMs = captureEnd,
+            earliestStartElapsedMs = session.clock.earliestStart(captureEnd, count * 500L / session.rate),
         )
     }
 

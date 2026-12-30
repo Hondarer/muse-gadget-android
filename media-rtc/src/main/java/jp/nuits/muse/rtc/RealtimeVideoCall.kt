@@ -70,6 +70,8 @@ class RealtimeVideoCall(
     private val playbackQueue = ArrayDeque<Pair<ByteArray, Boolean>>()
     private var playbackBytes = 0
     private var writingAudible = false
+    /** Barge-ins so far. A write that began before the latest one must not restore what it cleared. */
+    private var interruptions = 0
 
     @Volatile
     private var speechEndMs = 0L
@@ -88,6 +90,7 @@ class RealtimeVideoCall(
 
     override suspend fun bargeIn() {
         synchronized(playbackLock) {
+            interruptions++
             playbackQueue.clear()
             playbackBytes = 0
             writingAudible = false
@@ -318,7 +321,9 @@ class RealtimeVideoCall(
         var deadline = monotonicMs()
         while (true) {
             currentCoroutineContext().ensureActive()
+            var started = 0
             val item = synchronized(playbackLock) {
+                started = interruptions
                 val first = playbackQueue.peekFirst()
                 if (first == null || sink.queueCapacityBytes > 0 &&
                     sink.queuedBytes + first.first.size > sink.queueCapacityBytes) null
@@ -340,6 +345,7 @@ class RealtimeVideoCall(
             val duration = pcm.size * 1000L / (RealtimeVoiceCall.SAMPLE_RATE * 2)
             var reportedQueued: Int? = null
             var now = monotonicMs()
+            var interrupted = false
             try {
                 try {
                     val writtenQueued = sink.writePcm(pcm)
@@ -352,18 +358,28 @@ class RealtimeVideoCall(
                 val heldMs = if (reportedQueued != null) {
                     reportedQueued.coerceAtLeast(0).toLong() * 1000L / (RealtimeVoiceCall.SAMPLE_RATE * 2)
                 } else duration
-                if (audible) {
-                    val outLatency = safeDeviceLatencyMs { sink.outputLatencyMs }
-                    val finished = now + heldMs + outLatency
-                    synchronized(playbackLock) {
+                val outLatency = if (audible) safeDeviceLatencyMs { sink.outputLatencyMs } else 0L
+                synchronized(playbackLock) {
+                    interrupted = started != interruptions
+                    if (audible && !interrupted) {
+                        val finished = now + heldMs + outLatency
                         speechEndMs = maxOf(speechEndMs, finished)
                         playingUntilMs = maxOf(playingUntilMs, finished + RealtimeVoiceCall.SETTLE_MS)
-                        writingAudible = false
+                        activityMs = now
                     }
-                    activityMs = now
+                    writingAudible = false
                 }
             } finally {
                 synchronized(playbackLock) { writingAudible = false }
+            }
+            if (interrupted) {
+                // The barge-in may have flushed the device before this write reached it.
+                try {
+                    sink.flushPcm()
+                } catch (_: Exception) {
+                }
+                speaking = false
+                continue
             }
             val active = now < playingUntilMs
             if (active || speaking != active) onEvent(VideoCallEvent.AudioLevel(0, active))

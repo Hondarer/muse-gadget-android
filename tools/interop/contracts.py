@@ -65,9 +65,9 @@ FEATURES = [
      "autoGainBoostsQuietFarFieldSpeechWhileKeepingIdleNoiseBelowActivityGate "
      "sustainedAmbientElevationRelevelsAfterHoldAndTapImpulseRecoversWithinSettle "
      "lastFrameAutoGainScaleTracksEffectivePerFrameBoostDuringMidFrameDucking "
-     "roomNoiseNeverClearsTheWakeGuardWithOrWithoutAutomaticGain steadyTonesBuzzesAndBeepsAreNotSpeechAtAnyPitch "
+     "roomNoiseIsNeverSpeechHoweverItsLevelSteps tonesBeepsAndTheirSequencesAreNotSpeech theFrameSizeOfTheSourceDoesNotChangeTheResult "
      "quietSyllablesAreSpeechOnEveryPath thePreRollDoesNotLendItsLastFramesToTheWakeGuard "
-     "captureEndIsFixedAtTheReadAndUnknownForUntimedBacklog "
+     "captureEndIsFixedAtTheReadAndUnknownForUntimedBacklog backlogWithoutATimestampStaysOldUntilTheReaderHasCaughtUp "
      "captureDefersMicrophoneProbeAndAudioRecordUntilFirstRead"),
     ("rtc video_call voice_video",
      "rtc_media_dns rtc_rtp rtc_srtp video_call",
@@ -75,7 +75,7 @@ FEATURES = [
      "rtcJoinAndStunAndH264DepacketizerWork rtpRejectsMalformedExtensionAndPaddingAndStapADropsWholeUnit mediaDnsFallbackUsesAdvertisedAddressesAndFailsWithoutThem "
      "advertisedIceCanWinWhileDnsIsBlocked stalledDnsCannotExtendIceTimeout dnsAndJoinStartOnlyOnePathPerAddress tcpLossDuringIceSetupCannotReturnADeadPath "
      "exerciseVideo verify_official_video oneBrokenSinkDoesNotStopOthers finitePcmDoesNotLoseASampleAndContinuesAfterEof videoRetainsQuietAudioAfterSentSpeech "
-     "videoInputAutoGainSpeechDetectionIsInvariantToInputSplitting videoPlaybackRemainsActiveWhileLastAudibleFrameIsBeingWritten aWriteCompletingDuringTheCheckKeepsPlaybackActive"),
+     "videoInputAutoGainSpeechDetectionIsInvariantToInputSplitting videoPlaybackRemainsActiveWhileLastAudibleFrameIsBeingWritten aWriteCompletingDuringTheCheckKeepsPlaybackActive aWriteThatBeganBeforeABargeInDoesNotRestorePlayback"),
     ("wakeword wakeword_input wakeword_check",
      "wakeword_catch_up wakeword_check wakeword_cli wakeword_esp32_sync wakeword_input wakeword_setup",
      "WakeWordDetector WakeWordInput PreRollFrameBuffer BufferedPcmFrame listenForCalls selfCheck",
