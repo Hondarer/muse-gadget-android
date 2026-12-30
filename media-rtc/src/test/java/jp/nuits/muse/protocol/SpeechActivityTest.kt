@@ -38,11 +38,12 @@ class SpeechActivityTest {
         assertTrue(activity.update(210, 960))
     }
 
-    @Test fun autoGainScalingSuppressesAmbientRiseWhileDetectingQuietAndWhisperSpeech() {
+    @Test fun autoGainScalingSeparatesAmbientRisesFromSpeechTimeoutWhileDetectingQuietSpeech() {
         val rate = 16000
         val frameSamples16k = 640 // 40 ms
 
-        fun frame16k(frameIndex: Int, amp: Double, hz: Double = 420.0, dc: Double = -500.0): ByteArray {
+        fun sineFrame16k(frameIndex: Int, rms: Double, hz: Double = 420.0, dc: Double = -500.0): ByteArray {
+            val amp = rms * kotlin.math.sqrt(2.0)
             val out = ByteArray(frameSamples16k * 2)
             val buf = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
             val base = frameIndex * frameSamples16k
@@ -53,53 +54,83 @@ class SpeechActivityTest {
             return out
         }
 
-        // 1. Ambient noise increase (raw ~23 RMS -> ~59 RMS, zero speech) with auto-gain enabled:
-        // must produce zero false speech detections and hang up at the exact 5,000 ms initial wake limit.
-        for (autoGain in listOf(false, true)) {
-            val conditioner = MicPcmConditioner(sampleRateHz = rate, autoGain = autoGain)
-            val upsampler = Pcm16To24()
-            val activity = SpeechActivity()
-            val timer = CallSilenceTimer(CallSilenceConfig(initialTimeoutMs = 5_000L)) {}
-            timer.expired(busy = false, nowMs = 0L)
-            var speechFrames = 0
-            var expiredAtMs = -1L
-            for (f in 0 until 200) {
-                val amp = if (f < 25) 34.0 else 86.0
-                val pcm24k = upsampler.feed(conditioner.process(frame16k(f, amp)))
-                val rms = RealtimeVoiceCall.pcmRms(pcm24k)
-                if (activity.update(rms, pcm24k.size / 2, conditioner.autoGainScale)) {
-                    speechFrames++
-                    timer.speech()
-                }
-                val nowMs = (f + 1) * 40L
-                if (expiredAtMs < 0L && timer.expired(busy = false, nowMs = nowMs)) {
-                    expiredAtMs = nowMs
-                }
+        fun noiseFrame16k(rms: Double, rng: java.util.Random, dc: Double = -500.0): ByteArray {
+            val out = ByteArray(frameSamples16k * 2)
+            val buf = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+            for (i in 0 until frameSamples16k) {
+                val v = (dc + rms * rng.nextGaussian()).roundToInt().coerceIn(-32768, 32767)
+                buf.put(i, v.toShort())
             }
-            assertEquals("autoGain=$autoGain must not false-trigger speech on ambient rise", 0, speechFrames)
-            assertEquals("autoGain=$autoGain must expire at 5000 ms", 5_000L, expiredAtMs)
+            return out
         }
 
-        // 2. Quiet and soft far-field speech above idle noise must trigger within 80 ms (2 x 40 ms frames).
-        val profiles = listOf(
-            34.0 to 220.0, // Echo Show 5 idle (~24 RMS) -> quiet speech (~155 RMS)
-            34.0 to 140.0, // Echo Show 5 idle (~24 RMS) -> soft whisper (~99 RMS, aided by autoGain)
-            17.0 to 110.0, // Ultra-quiet mic (~12 RMS) -> quiet speech (~78 RMS, +15 dB autoGain)
+        // 1. Wide range of non-speech ambient rises (all below 120 raw RMS, including +15 dB max auto-gain
+        // quiet floors jumping to 70-100 RMS) must match autoGain=false: zero false speech and exact 5,000 ms expiry.
+        val ambientScenarios = listOf(
+            Triple("sine 23->59", 23.0 to 59.0, false),
+            Triple("sine 23->93", 23.0 to 93.0, false),
+            Triple("sine 12->70", 12.0 to 70.0, false),
+            Triple("noise 24->60", 24.0 to 60.0, true),
+            Triple("noise 24->100", 24.0 to 100.0, true),
+            Triple("noise 12->75", 12.0 to 75.0, true),
         )
-        for ((idleAmp, speechAmp) in profiles) {
+        for ((label, levels, isNoise) in ambientScenarios) {
+            for (autoGain in listOf(false, true)) {
+                val conditioner = MicPcmConditioner(sampleRateHz = rate, autoGain = autoGain)
+                val upsampler = Pcm16To24()
+                val activity = SpeechActivity()
+                val timer = CallSilenceTimer(CallSilenceConfig(initialTimeoutMs = 5_000L)) {}
+                timer.expired(busy = false, nowMs = 0L)
+                val rng = java.util.Random(42L)
+                var speechFrames = 0
+                var expiredAtMs = -1L
+                for (f in 0 until 200) {
+                    val targetRms = if (f < 25) levels.first else levels.second
+                    val raw = if (isNoise) noiseFrame16k(targetRms, rng) else sineFrame16k(f, targetRms)
+                    val pcm24k = upsampler.feed(conditioner.process(raw))
+                    val rms = RealtimeVoiceCall.pcmRms(pcm24k)
+                    if (activity.update(rms, pcm24k.size / 2, conditioner.lastFrameAutoGainScale)) {
+                        speechFrames++
+                        timer.speech()
+                    }
+                    val nowMs = (f + 1) * 40L
+                    if (expiredAtMs < 0L && timer.expired(busy = false, nowMs = nowMs)) {
+                        expiredAtMs = nowMs
+                    }
+                }
+                assertEquals("$label autoGain=$autoGain must not false-trigger speech", 0, speechFrames)
+                assertEquals("$label autoGain=$autoGain must expire at 5000 ms", 5_000L, expiredAtMs)
+            }
+        }
+
+        // 2. Quiet speech above the unboosted 120 RMS speech threshold triggers within 80 ms
+        // across both Echo Show 5 idle (~24 RMS) and ultra-quiet max-boost (+15 dB, ~12 RMS) rooms.
+        assertEquals(120, SpeechActivity.thresholdFor(1.0))
+        assertEquals(480, SpeechActivity.thresholdFor(4.0))
+        assertEquals(675, SpeechActivity.thresholdFor(5.62341325))
+        val speechProfiles = listOf(
+            24.0 to 155.0, // Echo Show 5 idle (~24 RMS) -> quiet speech (~155 RMS)
+            24.0 to 135.0, // Echo Show 5 idle (~24 RMS) -> softer quiet speech (~135 RMS)
+            12.0 to 135.0, // Ultra-quiet mic (~12 RMS, +15 dB autoGain) -> quiet speech (~135 RMS)
+        )
+        for ((idleRms, speechRms) in speechProfiles) {
             val conditioner = MicPcmConditioner(sampleRateHz = rate, autoGain = true)
             val upsampler = Pcm16To24()
             val activity = SpeechActivity()
             for (f in 0 until 25) {
-                val pcm24k = upsampler.feed(conditioner.process(frame16k(f, idleAmp)))
-                assertFalse(activity.update(RealtimeVoiceCall.pcmRms(pcm24k), pcm24k.size / 2, conditioner.autoGainScale))
+                val pcm24k = upsampler.feed(conditioner.process(sineFrame16k(f, idleRms)))
+                assertFalse(
+                    activity.update(RealtimeVoiceCall.pcmRms(pcm24k), pcm24k.size / 2, conditioner.lastFrameAutoGainScale),
+                )
             }
-            val speech1 = upsampler.feed(conditioner.process(frame16k(25, speechAmp, hz = 1000.0)))
-            assertFalse(activity.update(RealtimeVoiceCall.pcmRms(speech1), speech1.size / 2, conditioner.autoGainScale))
-            val speech2 = upsampler.feed(conditioner.process(frame16k(26, speechAmp, hz = 1000.0)))
+            val speech1 = upsampler.feed(conditioner.process(sineFrame16k(25, speechRms, hz = 1000.0)))
+            assertFalse(
+                activity.update(RealtimeVoiceCall.pcmRms(speech1), speech1.size / 2, conditioner.lastFrameAutoGainScale),
+            )
+            val speech2 = upsampler.feed(conditioner.process(sineFrame16k(26, speechRms, hz = 1000.0)))
             assertTrue(
-                "profile idle=$idleAmp speech=$speechAmp must trigger at 80 ms",
-                activity.update(RealtimeVoiceCall.pcmRms(speech2), speech2.size / 2, conditioner.autoGainScale),
+                "profile idle=$idleRms speech=$speechRms must trigger at 80 ms",
+                activity.update(RealtimeVoiceCall.pcmRms(speech2), speech2.size / 2, conditioner.lastFrameAutoGainScale),
             )
         }
     }

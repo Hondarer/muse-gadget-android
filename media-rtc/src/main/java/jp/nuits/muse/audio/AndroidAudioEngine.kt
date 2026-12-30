@@ -313,8 +313,11 @@ class AndroidMic24kCapture(
     val appliedGainDb: Double
         get() = activeSession?.conditioner?.appliedGainDb ?: configuredGainDb
 
+    @Volatile
+    private var lastFrameAutoGainScale: Double = 1.0
+
     override val autoGainScale: Double
-        get() = activeSession?.conditioner?.autoGainScale ?: 1.0
+        get() = lastFrameAutoGainScale
 
     private val latency = LatencyMeter(fallbackMs = 0L)
     private val stamp = AudioTimestamp()
@@ -406,7 +409,8 @@ class AndroidMic24kCapture(
         framesRead += count / 2
         val nativeBytes = if (count == frame.size) frame else frame.copyOf(count)
         session.conditioner.processInPlace(nativeBytes)
-        val gainScale = session.conditioner.autoGainScale
+        val gainScale = session.conditioner.lastFrameAutoGainScale
+        lastFrameAutoGainScale = gainScale
         val pcm24k = session.decimator?.feed(nativeBytes) ?: session.upsampler?.feed(nativeBytes) ?: nativeBytes
         CapturedPcmFrame(
             pcm24k = pcm24k,

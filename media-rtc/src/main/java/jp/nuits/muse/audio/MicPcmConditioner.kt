@@ -104,6 +104,9 @@ class MicPcmConditioner(
     @Volatile
     private var publishedAutoScale: Double = 1.0
 
+    @Volatile
+    private var publishedLastFrameAutoScale: Double = 1.0
+
     /** Manual software gain in dB ([MIN_GAIN_DB]..[MAX_GAIN_DB]). Can be updated while streaming. */
     var gainDb: Double
         get() = currentGainDb
@@ -116,6 +119,14 @@ class MicPcmConditioner(
     /** Live automatic preamp scale (`1.0` when [autoGain] is disabled or inactive). */
     val autoGainScale: Double
         get() = if (useAutoGain) publishedAutoScale else 1.0
+
+    /**
+     * Effective RMS automatic preamp scale actually applied across the most recent [process] call
+     * (`1.0` when [autoGain] is disabled or before any frame is processed). Tracks within-frame
+     * gain changes such as peak ducking so downstream speech-activity checks stay gain-invariant.
+     */
+    val lastFrameAutoGainScale: Double
+        get() = if (useAutoGain) publishedLastFrameAutoScale else 1.0
 
     /** Total currently applied gain in dB (manual [gainDb] plus live [autoGain] boost). */
     val appliedGainDb: Double
@@ -150,6 +161,7 @@ class MicPcmConditioner(
         targetAutoScale = 1.0
         liveAutoScale = 1.0
         publishedAutoScale = 1.0
+        publishedLastFrameAutoScale = 1.0
         winCount = 0
         winSumSq = 0.0
         winTransitions = 0
@@ -184,6 +196,8 @@ class MicPcmConditioner(
         var sHold = speechHoldWindows
         var prevRaw = lastRawSample
         val minActiveTransitions = maxOf(1, windowSamples / 16)
+        var frameManualSumSq = 0.0
+        var frameOutSumSq = 0.0
 
         var idx = 0
         while (idx < length) {
@@ -257,6 +271,12 @@ class MicPcmConditioner(
             } else {
                 round(scaled).toInt().coerceIn(-32768, 32767)
             }
+            if (useAutoGain) {
+                val manual = filtered * scale
+                frameManualSumSq += manual * manual
+                val outDouble = outSample.toDouble()
+                frameOutSumSq += outDouble * outDouble
+            }
 
             pcmLe[idx] = (outSample and 0xff).toByte()
             pcmLe[idx + 1] = ((outSample ushr 8) and 0xff).toByte()
@@ -272,6 +292,11 @@ class MicPcmConditioner(
             liveAutoScale = autoScale
             targetAutoScale = desiredAuto
             publishedAutoScale = autoScale
+            publishedLastFrameAutoScale = if (frameManualSumSq > 0.0) {
+                maxOf(1.0, sqrt(frameOutSumSq / frameManualSumSq))
+            } else {
+                autoScale
+            }
             winCount = wCount
             winSumSq = wSumSq
             winTransitions = wTrans

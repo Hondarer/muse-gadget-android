@@ -311,6 +311,12 @@ class WakeWordDetector(
 
 class WakeWordBacklogException : java.io.IOException("Wake word capture exceeded the admission buffer")
 
+/** One buffered 24 kHz PCM frame paired with the automatic preamp scale applied at capture time. */
+class BufferedPcmFrame(
+    val pcm: ByteArray,
+    val autoGainScale: Double = 1.0,
+)
+
 /** One second before detection. At most 91 seconds including admission, measured in PCM bytes. */
 class PreRollFrameBuffer(
     private val maxPreRollBytes: Int = 48_000,
@@ -320,7 +326,7 @@ class PreRollFrameBuffer(
         require(maxPreRollBytes in 0..maxStartupBytes && maxPreRollBytes % 2 == 0 && maxStartupBytes > 0)
     }
 
-    private val frames = ArrayDeque<ByteArray>()
+    private val frames = ArrayDeque<BufferedPcmFrame>()
     private var capturing = false
     private var bytes = 0
     private var muteUntilElapsedMs = 0L
@@ -328,29 +334,38 @@ class PreRollFrameBuffer(
     var preRollBytesAtTrigger: Int = 0
         private set
 
+    private fun normalizeScale(scale: Double): Double =
+        if (scale.isFinite() && scale > 1.0) scale else 1.0
+
     @Synchronized
-    fun pushFrame(frameBytes: ByteArray, nowElapsedMs: Long = android.os.SystemClock.elapsedRealtime()) {
-        if (!offer(frameBytes, nowElapsedMs)) {
+    fun pushFrame(
+        frameBytes: ByteArray,
+        nowElapsedMs: Long = android.os.SystemClock.elapsedRealtime(),
+        autoGainScale: Double = 1.0,
+    ) {
+        if (!offer(frameBytes, nowElapsedMs, autoGainScale)) {
             overflow = true
             throw WakeWordBacklogException()
         }
     }
 
     @Synchronized
-    internal fun offer(frame: ByteArray, now: Long): Boolean {
+    internal fun offer(frame: ByteArray, now: Long, autoGainScale: Double = 1.0): Boolean {
         require(frame.size in 2..1920 && frame.size % 2 == 0) { "Expected 1–960 PCM16 samples" }
         if (overflow) throw WakeWordBacklogException()
         if (capturing) {
             if (now < muteUntilElapsedMs) return true
             if (frame.size > maxStartupBytes - bytes) return false
         }
-        frames.addLast(frame)
+        frames.addLast(BufferedPcmFrame(frame, normalizeScale(autoGainScale)))
         bytes += frame.size
         while (!capturing && bytes > maxPreRollBytes) {
             val excess = bytes - maxPreRollBytes
             val first = frames.removeFirst()
-            if (excess < first.size) frames.addFirst(first.copyOfRange(excess, first.size))
-            bytes -= minOf(excess, first.size)
+            if (excess < first.pcm.size) {
+                frames.addFirst(BufferedPcmFrame(first.pcm.copyOfRange(excess, first.pcm.size), first.autoGainScale))
+            }
+            bytes -= minOf(excess, first.pcm.size)
         }
         return true
     }
@@ -374,11 +389,14 @@ class PreRollFrameBuffer(
     }
 
     @Synchronized
-    fun pollTriggeredFrame(): ByteArray? {
+    fun pollTriggeredBufferedFrame(): BufferedPcmFrame? {
         if (overflow) throw WakeWordBacklogException()
         if (!capturing) return null
-        return frames.pollFirst()?.also { bytes -= it.size }
+        return frames.pollFirst()?.also { bytes -= it.pcm.size }
     }
+
+    @Synchronized
+    fun pollTriggeredFrame(): ByteArray? = pollTriggeredBufferedFrame()?.pcm
 
     @Synchronized
     fun backlogBytes(): Int = if (capturing) bytes else 0

@@ -181,4 +181,31 @@ class WakeWordInputTest {
         assertEquals("remote_stop", reason)
         assertEquals(listOf(true, false), transitions)
     }
+
+    @Test fun preRollFrameBufferPreservesPerFrameAutoGainScaleAcrossTrimAndPoll() {
+        val buffer = PreRollFrameBuffer(maxPreRollBytes = 12, maxStartupBytes = 64)
+        buffer.pushFrame(byteArrayOf(1, 2, 3, 4, 5, 6, 7, 8), nowElapsedMs = 10L, autoGainScale = 4.066)
+        buffer.pushFrame(byteArrayOf(9, 10, 11, 12, 13, 14, 15, 16), nowElapsedMs = 50L, autoGainScale = 4.064)
+        buffer.startCapture(includePreRoll = true)
+        buffer.pushFrame(byteArrayOf(17, 18, 19, 20), nowElapsedMs = 90L, autoGainScale = 1.0)
+        buffer.pushFrame(byteArrayOf(21, 22), nowElapsedMs = 130L, autoGainScale = Double.NaN)
+
+        val first = requireNotNull(buffer.pollTriggeredBufferedFrame())
+        assertArrayEquals(byteArrayOf(5, 6, 7, 8), first.pcm)
+        assertEquals(4.066, first.autoGainScale, 0.0)
+
+        val second = requireNotNull(buffer.pollTriggeredBufferedFrame())
+        assertArrayEquals(byteArrayOf(9, 10, 11, 12, 13, 14, 15, 16), second.pcm)
+        assertEquals(4.064, second.autoGainScale, 0.0)
+
+        val third = requireNotNull(buffer.pollTriggeredBufferedFrame())
+        assertArrayEquals(byteArrayOf(17, 18, 19, 20), third.pcm)
+        assertEquals(1.0, third.autoGainScale, 0.0)
+
+        val fourth = requireNotNull(buffer.pollTriggeredBufferedFrame())
+        assertArrayEquals(byteArrayOf(21, 22), fourth.pcm)
+        assertEquals(1.0, fourth.autoGainScale, 0.0)
+
+        assertNull(buffer.pollTriggeredBufferedFrame())
+    }
 }

@@ -64,7 +64,8 @@ FEATURES = [
      "removesDcOffsetWithoutStartupSpikeAndAmplifiesQuietSpeechBand "
      "autoGainBoostsQuietFarFieldSpeechWhileKeepingIdleNoiseBelowActivityGate "
      "sustainedAmbientElevationRelevelsAfterHoldAndTapImpulseRecoversWithinSettle "
-     "autoGainScalingSuppressesAmbientRiseWhileDetectingQuietAndWhisperSpeech "
+     "lastFrameAutoGainScaleTracksEffectivePerFrameBoostDuringMidFrameDucking "
+     "autoGainScalingSeparatesAmbientRisesFromSpeechTimeoutWhileDetectingQuietSpeech "
      "captureDefersMicrophoneProbeAndAudioRecordUntilFirstRead"),
     ("rtc video_call voice_video",
      "rtc_media_dns rtc_rtp rtc_srtp video_call",
@@ -74,10 +75,11 @@ FEATURES = [
      "exerciseVideo verify_official_video oneBrokenSinkDoesNotStopOthers finitePcmDoesNotLoseASampleAndContinuesAfterEof videoRetainsQuietAudioAfterSentSpeech"),
     ("wakeword wakeword_input wakeword_check",
      "wakeword_catch_up wakeword_check wakeword_cli wakeword_esp32_sync wakeword_input wakeword_setup",
-     "WakeWordDetector WakeWordInput PreRollFrameBuffer listenForCalls selfCheck",
+     "WakeWordDetector WakeWordInput PreRollFrameBuffer BufferedPcmFrame listenForCalls selfCheck",
      "finiteAudioPausesAtCapacityAndRetainsTheLastSecondBeforeDetection liveOverflowIsExplicitAndCannotTriggerAnotherCall "
      "disablingListeningCancelsTheWakeCallAndStopsCapture failedCleanupAndCancellationStopListeningAndNoWakeNeverInvokes "
-     "feedPcmDispatchesLittleEndianSamplesAcrossSupportedRates playbackSuppressionClearsPreRollAndResumesDetectionCleanly"),
+     "feedPcmDispatchesLittleEndianSamplesAcrossSupportedRates playbackSuppressionClearsPreRollAndResumesDetectionCleanly "
+     "preRollFrameBufferPreservesPerFrameAutoGainScaleAcrossTrimAndPoll"),
     ("",
      "",
      "AvatarSync soundPlayCommand AndroidSoundPlayer PlaybackEchoGuard",

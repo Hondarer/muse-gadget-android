@@ -6,11 +6,10 @@ import kotlin.math.roundToInt
 internal class SpeechActivity {
     companion object {
         internal const val BASE_SPEECH_RMS = 120
-        internal const val MAX_SCALED_SPEECH_RMS = 360
 
         internal fun thresholdFor(autoGainScale: Double): Int {
             val scale = if (autoGainScale.isFinite() && autoGainScale > 1.0) autoGainScale else 1.0
-            return (BASE_SPEECH_RMS * scale).roundToInt().coerceIn(BASE_SPEECH_RMS, MAX_SCALED_SPEECH_RMS)
+            return (BASE_SPEECH_RMS * scale).roundToInt()
         }
     }
 
@@ -18,7 +17,8 @@ internal class SpeechActivity {
 
     fun update(rms: Int, samples24k: Int, autoGainScale: Double = 1.0): Boolean {
         // Echo Show 5 unboosted: idle RMS around 20–60, quiet speech around 150–250.
-        // Scale with live auto-gain (capped at 360 RMS) so lifted ambient noise stays below the gate.
+        // Undo the frame's live automatic preamp scale completely so call silence timeouts remain
+        // invariant to auto-gain and ambient noise rises below 120 unboosted RMS never extend calls.
         val threshold = thresholdFor(autoGainScale)
         samples = if (rms >= threshold) (samples + samples24k).coerceAtMost(1920) else 0
         return samples >= 1920 // 80 ms at 24 kHz

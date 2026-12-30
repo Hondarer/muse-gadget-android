@@ -251,4 +251,23 @@ class MicPcmConditionerTest {
         assertTrue("sustained new ambient floor should settle back near ceiling (< 115), got $settledFanRms",
             settledFanRms < 115.0)
     }
+
+    @Test fun lastFrameAutoGainScaleTracksEffectivePerFrameBoostDuringMidFrameDucking() {
+        val rate = 16000
+        val cond = MicPcmConditioner(sampleRateHz = rate, highPassHz = 80.0, autoGain = true)
+        cond.process(sineWithDc(rate = rate, count = 9600, hz = 420.0, amp = 34.0)) // ~24 RMS -> ~4x
+
+        // 40 ms frame: first 20 ms quiet ambient (amplified ~4x), second 20 ms sudden peak that ducks live gain to ~1x.
+        val mixed = ShortArray(640) { i ->
+            val amp = if (i < 320) 100.0 else 28000.0
+            (amp * sin(2.0 * PI * 420.0 * i / rate)).roundToInt().coerceIn(-32768, 32767).toShort()
+        }
+        val out = decode(cond.process(encode(mixed)))
+        val outRms = rmsOf(out)
+        val rawRms = rmsOf(mixed)
+        val effective = cond.lastFrameAutoGainScale
+        // Effective scale stays >= 1.0 and tracks actual frame energy ratio rather than the post-duck endpoint alone.
+        assertTrue("effective scale ($effective) should be >= 1.0", effective >= 1.0)
+        assertEquals(rawRms, outRms / effective, rawRms * 0.15)
+    }
 }
