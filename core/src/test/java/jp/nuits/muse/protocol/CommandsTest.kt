@@ -208,4 +208,24 @@ class CommandsTest {
         var remaining = 2
         assertNull(moved.dispatch("stale", "job.move", JSONObject()) { remaining-- > 0 })
     }
+
+    @Test fun commandOrderDoesNotChangeAcceptedSetAndDeviceSkillsStaysWithinReplyLimit() = runBlocking {
+        val alpha = Command("app.alpha", "a".repeat(150_000)) { it }
+        val beta = Command("app.beta", "b".repeat(150_000)) { it }
+        val forward = CommandDispatcher(device, listOf(alpha, beta), "id")
+        val reverse = CommandDispatcher(device, listOf(beta, alpha), "id")
+        assertEquals(setOf("app.beta"), forward.omitted)
+        assertEquals(setOf("app.beta"), reverse.omitted)
+
+        // Registration holding >96 KiB of commands still returns a valid <=96 KiB device.skills reply.
+        val many = (0 until 320).map { i -> Command("demo.c$i", "d".repeat(260)) { it } }
+        val largeDispatcher = CommandDispatcher(device, many, "id")
+        assertTrue(largeDispatcher.omitted.isEmpty())
+        val skillsReply = largeDispatcher.dispatch("s", "device.skills", JSONObject()) { true }!!
+        assertTrue(skillsReply.getBoolean("ok"))
+        assertTrue(ControlFraming.encodeMessage(skillsReply).size <= MAX_REPLY_BYTES)
+
+        // Error replacement envelope also respects the 96 KiB reply ceiling.
+        assertNull(largeDispatcher.dispatch("x".repeat(100_000), "demo.c0", JSONObject()) { true })
+    }
 }

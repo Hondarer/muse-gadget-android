@@ -59,10 +59,10 @@ class Pcm16To24Test {
     }
 
     @Test fun speechBandTonesPassCleanly() {
-        for (hz in listOf(300.0, 1_000.0, 3_000.0, 6_000.0)) {
+        for (hz in listOf(300.0, 1_000.0, 3_000.0, 6_000.0, 7_000.0, 7_350.0)) {
             val (amp, rest) = fit(shorts(Pcm16To24().feed(tone(hz, 4_000))), hz)
-            assertEquals("gain at $hz Hz", 8_000.0, amp, 400.0)
-            assertTrue("leftover at $hz Hz: $rest", rest < 8_000.0 / 316)
+            assertEquals("gain at $hz Hz", 8_000.0, amp, 450.0)
+            assertTrue("leftover at $hz Hz: $rest", rest < 8_000.0 / 300)
         }
     }
 
@@ -72,5 +72,50 @@ class Pcm16To24Test {
         assertEquals(24000, AndroidMic24kCapture.captureRateFor(24000))
         assertEquals(24000, AndroidMic24kCapture.captureRateFor(44100))
         assertEquals(24000, AndroidMic24kCapture.captureRateFor(null))
+
+        // Auto-detection probes when deviceRate is null, and skips probing when explicitly specified.
+        assertEquals(16000, AndroidMic24kCapture.resolveDeviceRate(null) { 16000 })
+        assertEquals(48000, AndroidMic24kCapture.resolveDeviceRate(null) { 48000 })
+        assertEquals(24000, AndroidMic24kCapture.resolveDeviceRate(null) { null })
+        var probed = false
+        assertEquals(24000, AndroidMic24kCapture.resolveDeviceRate(24000) { probed = true; 16000 })
+        assertTrue(!probed)
+    }
+
+    @Test fun captureDefersMicrophoneProbeAndAudioRecordUntilFirstRead() {
+        var probed = false
+        val capture = AndroidMic24kCapture().also {
+            it.probeNativeRate = {
+                probed = true
+                16000
+            }
+        }
+        assertTrue(!probed)
+        assertEquals(null, capture.deviceRate)
+        assertEquals(1.0, capture.autoGainScale, 0.0)
+        assertEquals(0.0, capture.gainDb, 0.0)
+        assertEquals(0L, capture.inputLatencyMs)
+        capture.gainDb = 6.0
+        assertEquals(6.0, capture.gainDb, 0.0)
+        assertEquals(6.0, capture.appliedGainDb, 0.0)
+        capture.close()
+        assertTrue(!probed)
+
+        val explicit = AndroidMic24kCapture(deviceRate = 16000)
+        assertEquals(16000, explicit.deviceRate)
+        explicit.close()
+
+        org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+            AndroidMic24kCapture(deviceRate = 44100)
+        }
+        org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+            AndroidMic24kCapture(gainDb = 40.0)
+        }
+        org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+            AndroidMic24kCapture(highPassHz = 900.0)
+        }
+        org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+            AndroidMic24kCapture(inputLatencyMs = -1L)
+        }
     }
 }

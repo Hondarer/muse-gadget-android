@@ -7,6 +7,7 @@ import android.media.AudioRecord
 import android.media.AudioTimestamp
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import android.os.SystemClock
 import jp.nuits.muse.protocol.CheckStatus
 import jp.nuits.muse.protocol.DeviceCheck
 import jp.nuits.muse.protocol.RealtimeVoiceCall
@@ -18,6 +19,8 @@ import jp.nuits.muse.rtc.Pcm16To24
 import jp.nuits.muse.rtc.Pcm24To48Upsampler
 import jp.nuits.muse.rtc.Pcm48To24Downsampler
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.IOException
 
@@ -218,24 +221,144 @@ internal fun writeAll(
 }
 
 /**
- * Start capture on the first read, so VM lookup and admission cannot queue pre-call audio.
+ * One 40 ms microphone capture frame: [pcm24k] resampled for 24 kHz voice/video calls, and
+ * [nativePcm] at [nativeSampleRate] (16, 24, or 48 kHz, after high-pass filtering and gain) so a
+ * wake-word detector can consume the microphone's own rate without a second resampler pass.
  *
- * @param deviceRate the rate the microphone is opened at: 24000, 48000 (decimated here) or 16000
- *   (resampled here with [Pcm16To24]). Use the rate the device's microphone really runs at, from
- *   [nativeInputRate], so Android does not resample it on the way.
+ * [captureEndElapsedMs] is when the last sample was recorded, on the `SystemClock.elapsedRealtime`
+ * clock. It is fixed at the read, so later delays do not make old audio look new. Null when the
+ * device reports no timestamp and the frame was already waiting in the recording buffer.
+ *
+ * [earliestStartElapsedMs] is never null once captured: no sample is older than this. While the end
+ * is unknown it continues from the previous frame, so a reader catching up with the buffer can keep
+ * excluding what may have been recorded during a sound. It is the start time once the end is known.
+ */
+class CapturedPcmFrame(
+    val pcm24k: ByteArray,
+    val nativePcm: ByteArray,
+    val nativeSampleRate: Int,
+    val autoGainScale: Double = 1.0,
+    val captureEndElapsedMs: Long? = null,
+    val earliestStartElapsedMs: Long? = captureEndElapsedMs?.let {
+        it - pcm24k.size.toLong() * 1000 / (RealtimeVoiceCall.SAMPLE_RATE * 2)
+    },
+)
+
+/** Follows a recording from [startedMs]: frames are contiguous, so each starts no earlier than the last one ended. */
+internal class CaptureClock(startedMs: Long) {
+    private var earliestNextMs = startedMs
+
+    /** [endMs] is the known end of the next frame, or null. Returns the earliest time it can have started. */
+    fun earliestStart(endMs: Long?, durationMs: Long): Long {
+        val start = endMs?.minus(durationMs) ?: earliestNextMs
+        earliestNextMs = start + durationMs
+        return start
+    }
+}
+
+// A read that waited at least this long emptied the buffer, so its frame ended as it returned.
+private const val LIVE_READ_MS = 15L
+
+/**
+ * [timestampMs] is the capture end from audio timestamps. One that trails the read by more than
+ * [RealtimeVoiceCall.MAX_DEVICE_LATENCY_MS] is a device error, not audio held in the buffer.
+ */
+internal fun captureEndMs(timestampMs: Long?, fixedLatencyMs: Long?, readEndMs: Long, blockedMs: Long): Long? = when {
+    fixedLatencyMs != null -> readEndMs - fixedLatencyMs
+    timestampMs != null && readEndMs - timestampMs <= RealtimeVoiceCall.MAX_DEVICE_LATENCY_MS ->
+        minOf(timestampMs, readEndMs)
+    blockedMs >= LIVE_READ_MS -> readEndMs
+    else -> null
+}
+
+/**
+ * Start capture on the first read, so VM lookup and admission cannot queue pre-call audio or
+ * activate the microphone before reading begins.
+ *
+ * @param deviceRate the rate the microphone is opened at (`16000`, `24000`, or `48000`), or `null`
+ *   (the default) to detect the microphone's native rate automatically on the first read via
+ *   [nativeInputRate] and [captureRateFor] so Android's capture path does not apply
+ *   linear-interpolation resampling.
  * @param inputLatencyMs a known delay from the microphone to [nextFrame]. Null (the default)
  *   measures it from AudioRecord timestamps, and uses 0 until the device reports one.
+ * @param audioSource the [MediaRecorder.AudioSource] passed to [AudioRecord] (defaults to
+ *   [MediaRecorder.AudioSource.VOICE_RECOGNITION]).
+ * @param gainDb manual software microphone gain in dB
+ *   ([MicPcmConditioner.MIN_GAIN_DB]..[MicPcmConditioner.MAX_GAIN_DB]), applied before resampling.
+ * @param highPassHz first-order high-pass cutoff in Hz (defaults to [MicPcmConditioner.DEFAULT_HIGH_PASS_HZ],
+ *   or `0.0` to disable) to remove DC offset and low-frequency rumble before gain.
+ * @param autoGain enables noise-floor-guarded slow automatic preamp boost (defaults to `true`, up to
+ *   [MicPcmConditioner.DEFAULT_MAX_AUTO_GAIN_DB]) so quiet far-field microphones reach the wake-word
+ *   front end's operating range without lifting background noise above the speech-activity gate.
  */
 class AndroidMic24kCapture(
-    private val deviceRate: Int = 24000,
+    deviceRate: Int? = null,
     inputLatencyMs: Long? = null,
+    val audioSource: Int = MediaRecorder.AudioSource.VOICE_RECOGNITION,
+    gainDb: Double = 0.0,
+    val highPassHz: Double = MicPcmConditioner.DEFAULT_HIGH_PASS_HZ,
+    val autoGain: Boolean = true,
 ) : VoicePcmSource, java.io.Closeable {
+    private val requestedDeviceRate: Int? = deviceRate
     private val fixedInputLatencyMs: Long? = inputLatencyMs
 
+    @Volatile
+    private var resolvedDeviceRate: Int? = deviceRate
+
+    /**
+     * Active capture sample rate (`16000`, `24000`, or `48000`), or `null` before the first read
+     * when [deviceRate] was omitted for lazy native-rate detection.
+     */
+    val deviceRate: Int?
+        get() = resolvedDeviceRate
+
+    @Volatile
+    private var configuredGainDb: Double = gainDb
+
+    internal var probeNativeRate: () -> Int? = { nativeInputRate(audioSource) }
+
     init {
-        require(deviceRate == 16000 || deviceRate == 24000 || deviceRate == 48000)
+        require(deviceRate == null || deviceRate == 16000 || deviceRate == 24000 || deviceRate == 48000)
         require(fixedInputLatencyMs == null || fixedInputLatencyMs in 0L..RealtimeVoiceCall.MAX_DEVICE_LATENCY_MS)
+        MicPcmConditioner.validateHighPassHz(highPassHz)
+        MicPcmConditioner.validateGainDb(gainDb)
     }
+
+    private class CaptureSession(
+        val rate: Int,
+        val record: AudioRecord,
+        val conditioner: MicPcmConditioner,
+        val readBytes: Int,
+        val decimator: Pcm48To24Downsampler?,
+        val upsampler: Pcm16To24?,
+        val clock: CaptureClock,
+    )
+
+    private val startMutex = Mutex()
+    @Volatile
+    private var activeSession: CaptureSession? = null
+    private var closed = false
+
+    /** Manual software microphone gain in dB, mutable before or while capture is running. */
+    var gainDb: Double
+        get() = activeSession?.conditioner?.gainDb ?: configuredGainDb
+        set(value) {
+            MicPcmConditioner.validateGainDb(value)
+            synchronized(this) {
+                configuredGainDb = value
+                activeSession?.conditioner?.gainDb = value
+            }
+        }
+
+    /** Total currently applied software gain in dB (manual [gainDb] plus live [autoGain] boost). */
+    val appliedGainDb: Double
+        get() = activeSession?.conditioner?.appliedGainDb ?: configuredGainDb
+
+    @Volatile
+    private var lastFrameAutoGainScale: Double = 1.0
+
+    override val autoGainScale: Double
+        get() = lastFrameAutoGainScale
 
     private val latency = LatencyMeter(fallbackMs = 0L)
     private val stamp = AudioTimestamp()
@@ -245,68 +368,134 @@ class AndroidMic24kCapture(
     override val inputLatencyMs: Long
         get() = fixedInputLatencyMs ?: latency.value { measureInputLatency() }
 
-    private fun measureInputLatency(): Long? = synchronized(this) {
-        if (closed || !started) return null
-        if (record.getTimestamp(stamp, AudioTimestamp.TIMEBASE_MONOTONIC) != AudioRecord.SUCCESS) return null
-        val capturedAt = stamp.nanoTime + (framesRead - stamp.framePosition) * 1_000_000_000 / deviceRate
-        ((System.nanoTime() - capturedAt) / 1_000_000).takeIf { it >= 0 }
+    private fun measureInputLatency(): Long? =
+        timestampedCaptureEndMs()?.let { SystemClock.elapsedRealtime() - it }?.takeIf { it >= 0 }
+
+    /** When the newest frame read was captured, or null while the device gives no timestamp. */
+    private fun timestampedCaptureEndMs(): Long? = synchronized(this) {
+        val session = activeSession
+        if (closed || session == null) return null
+        if (session.record.getTimestamp(stamp, AudioTimestamp.TIMEBASE_BOOTTIME) != AudioRecord.SUCCESS) return null
+        (stamp.nanoTime + (framesRead - stamp.framePosition) * 1_000_000_000 / session.rate) / 1_000_000
     }
 
     override val realtime = true
-    /** Bytes read per 40 ms frame at [deviceRate]. */
-    private val readBytes = FRAME * deviceRate / 24000
-    private val decimator = if (deviceRate == 48000) Pcm48To24Downsampler() else null
-    private val upsampler = if (deviceRate == 16000) Pcm16To24() else null
-    private val minBuf = AudioRecord.getMinBufferSize(deviceRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-    @SuppressLint("MissingPermission")
-    private val record = AudioRecord(
-        MediaRecorder.AudioSource.VOICE_RECOGNITION, deviceRate, AudioFormat.CHANNEL_IN_MONO,
-        AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf, QUEUE * deviceRate / 24000),
-    ).apply {
-        if (state != AudioRecord.STATE_INITIALIZED) {
-            release()
-            throw IOException("AudioRecord initialization failed")
-        }
-    }
-    private var started = false
-    private var closed = false
 
-    override suspend fun nextFrame(): ByteArray = withContext(Dispatchers.IO) {
-        synchronized(this@AndroidMic24kCapture) {
+    @SuppressLint("MissingPermission")
+    private suspend fun openOrGetSession(): CaptureSession {
+        synchronized(this) {
             check(!closed)
-            if (!started) {
-                record.startRecording()
-                started = true
+            activeSession?.let { return it }
+        }
+        return startMutex.withLock {
+            synchronized(this) {
+                check(!closed)
+                activeSession?.let { return@withLock it }
+            }
+            val rate = resolveDeviceRate(requestedDeviceRate, probeNativeRate)
+            synchronized(this) { check(!closed) }
+            val minBuf = AudioRecord.getMinBufferSize(
+                rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
+            )
+            val rec = AudioRecord(
+                audioSource, rate, AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf, QUEUE * rate / 24000),
+            )
+            if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                rec.release()
+                throw IOException("AudioRecord initialization failed")
+            }
+            var handedOff = false
+            try {
+                val startedMs = SystemClock.elapsedRealtime()
+                rec.startRecording()
+                synchronized(this) {
+                    check(!closed)
+                    val conditioner = MicPcmConditioner(
+                        sampleRateHz = rate,
+                        highPassHz = highPassHz,
+                        gainDb = configuredGainDb,
+                        autoGain = autoGain,
+                    )
+                    val created = CaptureSession(
+                        rate = rate,
+                        record = rec,
+                        conditioner = conditioner,
+                        readBytes = FRAME * rate / 24000,
+                        decimator = if (rate == 48000) Pcm48To24Downsampler() else null,
+                        upsampler = if (rate == 16000) Pcm16To24() else null,
+                        clock = CaptureClock(startedMs),
+                    )
+                    resolvedDeviceRate = rate
+                    activeSession = created
+                    handedOff = true
+                    created
+                }
+            } finally {
+                if (!handedOff) {
+                    runCatching {
+                        if (rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) rec.stop()
+                    }
+                    rec.release()
+                }
             }
         }
-        if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) throw IOException("Microphone stopped")
-        val frame = ByteArray(readBytes)
-        val count = record.read(frame, 0, frame.size, AudioRecord.READ_BLOCKING)
+    }
+
+    /**
+     * Reads the next 40 ms frame, returning both the conditioned native-rate PCM (for direct
+     * 16/24/48 kHz wake-word detection) and the 24 kHz PCM for calls.
+     */
+    suspend fun nextCapturedFrame(): CapturedPcmFrame = withContext(Dispatchers.IO) {
+        val session = openOrGetSession()
+        if (session.record.recordingState != AudioRecord.RECORDSTATE_RECORDING) throw IOException("Microphone stopped")
+        val frame = ByteArray(session.readBytes)
+        val readStart = SystemClock.elapsedRealtime()
+        val count = session.record.read(frame, 0, frame.size, AudioRecord.READ_BLOCKING)
+        val readEnd = SystemClock.elapsedRealtime()
         if (count <= 0 || count % 2 != 0) throw IOException("AudioRecord read failed ($count)")
         framesRead += count / 2
-        val bytes = if (count == frame.size) frame else frame.copyOf(count)
-        decimator?.feed(bytes) ?: upsampler?.feed(bytes) ?: bytes
+        val captureEnd = captureEndMs(timestampedCaptureEndMs(), fixedInputLatencyMs, readEnd, readEnd - readStart)
+        val nativeBytes = if (count == frame.size) frame else frame.copyOf(count)
+        session.conditioner.processInPlace(nativeBytes)
+        val gainScale = session.conditioner.lastFrameAutoGainScale
+        lastFrameAutoGainScale = gainScale
+        val pcm24k = session.decimator?.feed(nativeBytes) ?: session.upsampler?.feed(nativeBytes) ?: nativeBytes
+        CapturedPcmFrame(
+            pcm24k = pcm24k,
+            nativePcm = nativeBytes,
+            nativeSampleRate = session.rate,
+            autoGainScale = gainScale,
+            captureEndElapsedMs = captureEnd,
+            earliestStartElapsedMs = session.clock.earliestStart(captureEnd, count * 500L / session.rate),
+        )
     }
+
+    override suspend fun nextFrame(): ByteArray = nextCapturedFrame().pcm24k
 
     @Synchronized
     override fun close() {
         if (closed) return
         closed = true
-        try { if (started) record.stop() } finally { record.release() }
+        val session = activeSession
+        activeSession = null
+        if (session != null) {
+            try { session.record.stop() } finally { session.record.release() }
+        }
     }
 
     companion object {
         /**
-         * The rate the device's microphone runs at for this capture, read from Android's recording
+         * The rate the device's microphone runs at for [audioSource], read from Android's recording
          * configuration (API 29+) by opening it for a moment. Null when it cannot be told. Call it
          * while no capture of yours is open.
          */
         @SuppressLint("MissingPermission")
-        fun nativeInputRate(): Int? {
+        fun nativeInputRate(audioSource: Int = MediaRecorder.AudioSource.VOICE_RECOGNITION): Int? {
             if (android.os.Build.VERSION.SDK_INT < 29) return null
             val probe = runCatching {
                 AudioRecord(
-                    MediaRecorder.AudioSource.VOICE_RECOGNITION, 24000, AudioFormat.CHANNEL_IN_MONO,
+                    audioSource, 24000, AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT,
                     AudioRecord.getMinBufferSize(24000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT),
                 )
@@ -329,6 +518,14 @@ class AndroidMic24kCapture(
             16000 -> 16000
             48000 -> 48000
             else -> 24000
+        }
+
+        internal inline fun resolveDeviceRate(requested: Int?, probeNativeRate: () -> Int?): Int {
+            if (requested != null) {
+                require(requested == 16000 || requested == 24000 || requested == 48000)
+                return requested
+            }
+            return captureRateFor(probeNativeRate())
         }
     }
 }

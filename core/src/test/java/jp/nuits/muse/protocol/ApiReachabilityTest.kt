@@ -163,4 +163,29 @@ class ApiReachabilityTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test fun corruptRejectMarkRecoversOnForcedSetupAndRevocationHoldsInMemory() {
+        val dir = Files.createTempDirectory("pair-recover").toFile()
+        try {
+            val store = GadgetStateStore(dir)
+            val first = SavedPairing("acc1", "ref1", "device", "", "", "", "", 0, "none", "gadget-123abc")
+            val replacement = SavedPairing("acc2", "ref2", "device", "", "", "", "", 0, "none", "gadget-123abc")
+            store.saveNewPairing(first)
+            dir.resolve("rejected.json").writeText("{corrupt")
+            assertEquals(SavedPairingState.UNCLEAR, store.pairingState().state)
+            assertThrows(AlreadyPairedException::class.java) { store.preparePairing(force = false) }
+            val expected = store.preparePairing(force = true).third
+            assertEquals(first.pairingId, expected)
+            assertTrue(store.commitPairing(expected, replacement))
+            assertEquals(replacement, store.loadPairing())
+            assertFalse(dir.resolve("rejected.json").exists())
+
+            // Even if rejected.json cannot be written (directory occupies path), reject holds in memory.
+            dir.resolve("rejected.json").mkdir()
+            store.reject(replacement, hold = false)
+            assertNull(store.loadPairing())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }
