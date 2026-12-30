@@ -458,4 +458,27 @@ class VideoStreamTest {
             assertTrue("Expected TCP fallback to advertised 127.0.0.1", connected.get())
         }
     }
+
+    @Test fun fullDuplexLiveInputCanBeCancelledBeforeDrainingBufferedCapture() = runBlocking {
+        val sent = mutableListOf<ByteArray>()
+        var remaining = 8
+        val source = object : jp.nuits.muse.protocol.VoicePcmSource {
+            override val realtime = true
+            override suspend fun nextFrame(): ByteArray? {
+                if (remaining-- > 0) return ByteArray(1920)
+                kotlinx.coroutines.awaitCancellation()
+            }
+        }
+        val input = VideoInput(threshold = 0, trackSpeech = false, halfDuplex = false)
+        lateinit var task: kotlinx.coroutines.Job
+        task = launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            input.pump(source, realtime = true, gated = { false }, level = { _, _ -> }) { frame ->
+                sent += frame
+                if (sent.size == 1) launch { task.cancel() }
+            }
+        }
+        task.join()
+        assertTrue(task.isCancelled)
+        assertTrue("Expected cancellation before draining 16 frames, sent=${sent.size}", sent.size in 1..15)
+    }
 }

@@ -23,6 +23,7 @@ internal class MicInput(
     collectStats: Boolean,
     speechTimeoutSec: Double? = null,
     private var speechAfterBytes: Long = 0,
+    private val trackIdleActivity: Boolean = true,
 ) {
     init {
         require(threshold in 0..32767) { "Mic threshold must be between 0 and 32767" }
@@ -72,7 +73,8 @@ internal class MicInput(
         val scale = SpeechActivity.normalizeScale(autoGainScale)
         val wakeThreshold = (WAKE_SPEECH_RMS * scale).roundToInt()
         val unboosted = SpeechActivity.unboosted24k(pcm, scale, sampleRateHz)
-        val quiet = if (eof) null else quietSpeech.preview(unboosted)
+        val needsQuiet = !eof && (quietBytes != null || scale > 1.0 && (threshold > 0 || trackIdleActivity))
+        val quiet = if (needsQuiet) quietSpeech.preview(unboosted) else null
         // Without automatic gain, keep the official 300 RMS rule alone.
         val quietVoice = scale > 1.0 && quiet?.speech == true
         val active = rms >= maxOf(wakeThreshold, threshold) || quietVoice && rms >= threshold

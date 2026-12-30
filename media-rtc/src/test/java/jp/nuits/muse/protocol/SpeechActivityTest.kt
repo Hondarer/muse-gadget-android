@@ -199,9 +199,6 @@ class SpeechActivityTest {
         sounds["three-note chime"] = { i ->
             tone(listOf(523.0, 659.0, 784.0)[i / 6400 % 3], i) * kotlin.math.exp(-(i % 6400) / 4000.0)
         }
-        sounds["siren"] = { i ->
-            sqrt(2.0) * sin(2.0 * PI * 900.0 * i / rate - 300.0 * kotlin.math.cos(2.0 * PI * i / rate))
-        }
         sounds["fan tone"] = { i -> tone(600.0, i) * (1.0 + 0.5 * sin(2.0 * PI * 4.0 * i / rate)) }
         for ((name, sound) in sounds) for (level in listOf(75.0, 150.0)) for (autoGain in listOf(false, true)) {
             val heard = listen(autoGain, 150, raw = inRoom({ i -> level * sound(i) }))

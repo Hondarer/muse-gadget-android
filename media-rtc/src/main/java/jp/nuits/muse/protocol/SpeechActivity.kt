@@ -1,7 +1,5 @@
 package jp.nuits.muse.protocol
 
-import kotlin.math.PI
-import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sqrt
@@ -11,8 +9,8 @@ import kotlin.math.sqrt
  *
  * Audio is judged in 40 ms windows every 20 ms at its level before automatic gain, so the result
  * does not depend on the frame size a source happens to use. Speech is 80 ms of voiced sound whose
- * timbre keeps moving. Room noise is not voiced at any level, a beep or siren is a single tone, and
- * a buzzer or chord repeats itself, so neither getting louder nor alternating makes them speech.
+ * pitch or timbre keeps moving. Room noise is not periodic at any level, and a steady tone, buzzer,
+ * chord or spaced beep sequence repeats the same shape instead of moving.
  *
  * [loudNoiseCounts] also accepts an unvoiced burst at or above 120 RMS that rises out of the room and
  * falls back within 400 ms: speech buried in a loud room looks like that, and so does a knock. Leave
@@ -21,9 +19,7 @@ import kotlin.math.sqrt
 internal class SpeechActivity(private val loudNoiseCounts: Boolean = true) {
     private class Window(
         val level: Double,
-        /** Repeats at some pitch, as both voices and tones do. */
-        val periodic: Boolean,
-        /** Periodic, but not one pure tone. */
+        /** Repeats at a voice-range pitch, as both voices and tones do. */
         val voiced: Boolean,
         /** Voiced and sounding like the windows just before it. */
         val steady: Boolean,
@@ -85,20 +81,12 @@ internal class SpeechActivity(private val loudNoiseCounts: Boolean = true) {
         private const val BURST_RATIO = 1.8
         private const val MIN_VOICE_RMS = 45.0
         private const val MIN_VOICING = 0.46
-        private const val MAX_TONE_PURITY = 0.96
         private const val STEADY_SIMILARITY = 0.97
         private const val VOICE_SPAN = 10
         private const val VOICE_WINDOWS = 3 // 80 ms
         private const val PRE_EMPHASIS = 0.95
         private const val MIN_PITCH_LAG_8K = 6
         private const val MAX_PITCH_LAG_8K = 80
-
-        /** Unit-length autocorrelations of pure tones up to 4 kHz. */
-        private val TONES = Array(320) { k ->
-            val tone = DoubleArray(MAX_PITCH_LAG_8K) { cos(PI * (k + 0.5) / 320 * (it + 1)) }
-            val norm = sqrt(tone.sumOf { it * it })
-            DoubleArray(tone.size) { tone[it] / norm }
-        }
 
         internal fun normalizeScale(autoGainScale: Double): Double =
             if (autoGainScale.isFinite() && autoGainScale > 1.0) autoGainScale else 1.0
@@ -128,7 +116,7 @@ internal class SpeechActivity(private val loudNoiseCounts: Boolean = true) {
         }
 
         private fun hasBurst(windows: List<Window>): Boolean {
-            if (windows.any { it.periodic }) return false
+            if (windows.any { it.voiced }) return false
             val now = windows.last().level
             var before = Double.MAX_VALUE
             for (i in 0..windows.size - 4) {
@@ -143,7 +131,7 @@ internal class SpeechActivity(private val loudNoiseCounts: Boolean = true) {
             var energy = 0.0
             for (i in start until start + WINDOW) energy += samples[i] * samples[i]
             val level = sqrt(energy / WINDOW)
-            if (level < MIN_VOICE_RMS) return Window(level, periodic = false, voiced = false, steady = false, shape = null)
+            if (level < MIN_VOICE_RMS) return Window(level, voiced = false, steady = false, shape = null)
 
             val s8 = DoubleArray(WINDOW / 3) { i ->
                 (samples[start + 3 * i] + samples[start + 3 * i + 1] + samples[start + 3 * i + 2]) / 3
@@ -165,14 +153,13 @@ internal class SpeechActivity(private val loudNoiseCounts: Boolean = true) {
                 val weaker = min(head, tail)
                 if (weaker > 1e-6) shape[lag - 1] = (product / weaker).coerceIn(-1.0, 1.0)
             }
-            if (voicing < MIN_VOICING) return Window(level, periodic = false, voiced = false, steady = false, shape = null)
+            if (voicing < MIN_VOICING) return Window(level, voiced = false, steady = false, shape = null)
             val norm = sqrt(dot(shape, shape))
             for (i in shape.indices) shape[i] /= norm
-            val voiced = TONES.none { dot(it, shape) >= MAX_TONE_PURITY }
-            val steady = voiced && previous.takeLast(2).any {
+            val steady = previous.takeLast(2).any {
                 it.voiced && dot(it.shape!!, shape) >= STEADY_SIMILARITY
             }
-            return Window(level, periodic = true, voiced = voiced, steady = steady, shape = shape)
+            return Window(level, voiced = true, steady = steady, shape = shape)
         }
 
         private fun dot(a: DoubleArray, b: DoubleArray): Double {

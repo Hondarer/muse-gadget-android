@@ -292,7 +292,7 @@ class RealtimeVoiceCall(
     private val overallMs = timeoutMs(overallTimeoutSec)
     private val graceMs = graceTimeoutMs(overallGraceSec)
     private val readyMs = timeoutMs(readyTimeoutSec)
-    private val mic = MicInput(micThreshold, collectMicStats, speechTimeoutSec, speechAfterBytes)
+    private val mic = MicInput(micThreshold, collectMicStats, speechTimeoutSec, speechAfterBytes, trackIdleActivity = silenceTimer == null)
     private val turns = VoiceTurns(onEvent)
     private val inputStopped = VoiceInputStop()
     val isInputStopped get() = inputStopped.stopped
@@ -501,7 +501,7 @@ class RealtimeVoiceCall(
     private suspend fun input(source: VoicePcmSource, realtime: Boolean): Nothing {
         ready.await()
         val live = realtime && source.backlogBytes() == null
-        val activity = SpeechActivity()
+        val activity = if (silenceTimer != null) SpeechActivity() else null
         var next = monotonicMs()
         var position = 0L
         var eof = false
@@ -514,7 +514,7 @@ class RealtimeVoiceCall(
             eof = raw == null
             if (pastOverallLimit()) {
                 if (realtime && !eof) {
-                    activity.reset()
+                    activity?.reset()
                     onEvent(VoiceCallEvent.AudioLevel(0, synchronized(playback) { playback.speaking }))
                     yield()
                     continue
@@ -527,7 +527,7 @@ class RealtimeVoiceCall(
             if (!eof) position += bytes.size
             if (realtime && !eof && synchronized(playback) { playback.gated }) {
                 mic.gated(bytes, eof)
-                activity.reset()
+                activity?.reset()
                 onEvent(VoiceCallEvent.AudioLevel(0, speaking = true))
                 yield()
                 continue
@@ -541,7 +541,7 @@ class RealtimeVoiceCall(
                 if (frame.active) playback.active()
                 onEvent(VoiceCallEvent.AudioLevel(frame.rms, playback.speaking))
             }
-            if (activity.update(frame.unboosted24k)) {
+            if (activity?.update(frame.unboosted24k) == true) {
                 silenceTimer?.speech()
             }
             if (eof || !live) delay(next - monotonicMs())

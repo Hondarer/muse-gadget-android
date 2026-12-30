@@ -8,11 +8,16 @@ import jp.nuits.muse.protocol.monotonicMs
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.yield
 import kotlin.math.sqrt
 
 /** A 24 kHz source can split a 20 ms Opus frame at any sample boundary. */
-internal class VideoInput(threshold: Int) {
-    private val mic = MicInput(threshold, false)
+internal class VideoInput(
+    threshold: Int,
+    private val trackSpeech: Boolean = true,
+    private val halfDuplex: Boolean = true,
+) {
+    private val mic = MicInput(threshold, false, trackIdleActivity = !trackSpeech)
 
     suspend fun pump(
         source: VoicePcmSource,
@@ -22,7 +27,7 @@ internal class VideoInput(threshold: Int) {
         onActive: () -> Unit = {},
         send: (ByteArray) -> Unit,
     ): Nothing {
-        val activity = SpeechActivity()
+        val activity = if (trackSpeech) SpeechActivity() else null
         val upsampler = Pcm24To48Upsampler()
         val silence = ByteArray(MuseOpusEncoder.FRAME_BYTES)
         val pending = ByteArray(silence.size)
@@ -55,13 +60,13 @@ internal class VideoInput(threshold: Int) {
             pendingRawSumSq = 0.0
             if (realtime && gated()) {
                 mic.gated(pending)
-                activity.reset()
+                activity?.reset()
                 pace(silence)
                 return
             }
             while (!realtime && gated()) {
                 mic.gated(pending)
-                activity.reset()
+                activity?.reset()
                 pace(silence)
             }
             val pcmCopy = pending.copyOf()
@@ -73,7 +78,7 @@ internal class VideoInput(threshold: Int) {
                 sampleRateHz = 48000,
             )
             if (frame.active) onActive()
-            level(frame.rms, activity.update(frame.unboosted24k))
+            level(frame.rms, activity?.update(frame.unboosted24k) == true)
             pace(frame.pcm)
             mic.sent(frame)
         }
@@ -107,7 +112,11 @@ internal class VideoInput(threshold: Int) {
                     filled = 0
                 }
             }
-            if (realtime && source.backlogBytes() == null) deadline = monotonicMs().toDouble()
+            if (realtime && source.backlogBytes() == null) {
+                // Let cancellation and playback run between buffered captures in full duplex (#1012).
+                if (!halfDuplex) yield()
+                deadline = monotonicMs().toDouble()
+            }
         }
         if (filled != 0) {
             pending.fill(0, filled)

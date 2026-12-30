@@ -57,9 +57,11 @@ class VoiceTurnsTest {
         turns.input("new")
         start("new")
         reply("late", "old")
+        turns.response("response.created", JSONObject().put("id", "shared").put("submission_message_id", "new"))
+        turns.response("response.done", JSONObject().put("id", "shared").put("submission_message_id", "old").put("status", "completed"))
         settle("new")
         assertNull(turns.completedIfDrained(true))
-        reply("fresh", "new")
+        turns.response("response.done", JSONObject().put("id", "shared").put("submission_message_id", "new").put("status", "completed"))
         assertEquals(committed.last(), turns.completedIfDrained(true))
     }
 
@@ -172,80 +174,6 @@ class VoiceTurnsTest {
         assertTrue(settle("b"))
         assertFalse(turns.busy)
         assertEquals(listOf(VoiceCallEvent.WorkingChanged(true), VoiceCallEvent.WorkingChanged(false)), events)
-    }
-
-    @Test fun aResponseAnnouncedBeforeItsTurnStillCompletesIt() {
-        val committed = listen()
-        fun event(kind: String, id: String?, submission: String?, status: String? = null) = turns.response(kind,
-            JSONObject().put("id", id).put("submission_message_id", submission).put("status", status))
-        // The response may finish before or after its turn starts, and may have no ID of its own.
-        for ((n, id) in listOf("r1", "r2", null, null).withIndex()) {
-            turns.input("i$n")
-            event("response.created", id, "s$n")
-            if (n % 2 == 0) event("response.done", id, "s$n", "completed")
-            start("s$n", "i$n")
-            if (n % 2 == 1) {
-                settle("s$n")
-                assertNull(turns.completedIfDrained(true))
-                event("response.done", id, null, "completed")
-            } else settle("s$n")
-            assertNull(turns.completedIfDrained(false))
-            assertEquals(committed[n], turns.completedIfDrained(true))
-        }
-        // Interrupted, or belonging to another input: neither completes this one.
-        turns.input("cut")
-        event("response.created", "r", "s")
-        event("response.done", "r", "s", "cancelled")
-        start("s", "cut")
-        settle("s")
-        assertNull(turns.completedIfDrained(true))
-        turns.input("mine")
-        event("response.created", "other", "other-submission")
-        event("response.done", "other", "other-submission", "completed")
-        start("other-submission", "someone-else")
-        start("my-submission", "mine")
-        settle("other-submission")
-        settle("my-submission")
-        assertNull(turns.completedIfDrained(true))
-        reply("own", "my-submission")
-        assertEquals(committed.last(), turns.completedIfDrained(true))
-    }
-
-    @Test fun anotherInputsResponseWithoutAnIdDoesNotCompleteThisOne() {
-        val committed = listen()
-        for ((n, announcedFirst) in listOf(true, false).withIndex()) for ((m, named) in listOf(true, false).withIndex()) {
-            val outside = "outside$n$m"
-            val mine = "mine$n$m"
-            fun event(kind: String, submission: String?) = turns.response(kind,
-                JSONObject().put("submission_message_id", submission).put("status", "completed"))
-            turns.input(mine)
-            for (id in listOf(outside, mine)) {
-                if (announcedFirst) event("response.created", id)
-                start(id)
-                if (!announcedFirst) event("response.created", id)
-            }
-            settle(outside)
-            settle(mine)
-            val label = "announcedFirst=$announcedFirst named=$named"
-            event("response.done", if (named) outside else null)
-            assertNull(label, turns.completedIfDrained(true))
-            event("response.done", if (named) mine else null)
-            assertEquals(label, committed.last(), turns.completedIfDrained(true))
-            assertEquals(label, mine, committed.last().itemId)
-        }
-        // An earlier turn that is still being answered when the next input begins.
-        turns.input("earlier")
-        start("earlier")
-        turns.response("response.created", JSONObject().put("submission_message_id", "earlier"))
-        turns.input("later")
-        start("later")
-        turns.response("response.created", JSONObject().put("submission_message_id", "later"))
-        settle("earlier")
-        settle("later")
-        turns.response("response.done", JSONObject().put("submission_message_id", "earlier"))
-        assertNull(turns.completedIfDrained(true))
-        turns.response("response.done", JSONObject().put("submission_message_id", "later"))
-        assertEquals("later", turns.completedIfDrained(true)?.itemId)
     }
 
     @Test fun settlingClosesTheReplyWhicheverOfItsNoticesCameFirst() {

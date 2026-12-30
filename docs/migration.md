@@ -57,7 +57,7 @@ suspend fun talk(store: GadgetStateStore, vmId: String, threadId: String?): Stri
 
 起動語で通話を開始すると、誤検出でも通話が終わるまでマイク入力が送られる。待機を無効にしたときに発信準備と通話も中止できるよう、`onWake` から同じコルーチンで通話を実行し、`listenForCalls` のジョブをキャンセルして終了を待つ。
 
-`onWake` の中で VM と所有者を再確認する。入力には `WakeWordInput.nextFrame()`・`backlogBytes()`・`autoGainScale` を渡し（`listenForCalls` には `autoGainScale = { mic.autoGainScale }` を渡す）、`wakePreRollBytes` に `preRollBytes` を指定する。起動語を除いた場合も値は 0 とする。音声通話ではプリロール後の送信音声に5秒発話がなければ `no_speech` で終了する。自動ゲイン適用前の換算で300 RMS以上の音は、種類を問わず発話とみなす。自動ゲインで増幅している間は、それより小さい音も40ミリ秒の窓で分析し、声の高さを持つ音が音色を変えながら80ミリ秒以上続けば発話とみなす。300 RMS未満では、段階的に大きくなる広帯域の雑音や、高さの違う音が交互に鳴る電子音を発話に数えない。音程が連続して変わる警報音は声と区別できず、終了を取り消す場合がある。判定は入力フレームの長さに依存しない。プリロール内の音は80ミリ秒に数えない。手動発信は `wakePreRollBytes = null`。ライブの開始待ちバッファが上限を超えた場合は `WakeWordBacklogException` となる。検出器の再待機前に通話の終了を確認する。
+`onWake` の中で VM と所有者を再確認する。入力には `WakeWordInput.nextFrame()`・`backlogBytes()`・`autoGainScale` を渡し（`listenForCalls` には `autoGainScale = { mic.autoGainScale }` を渡す）、`wakePreRollBytes` に `preRollBytes` を指定する。起動語を除いた場合も値は 0 とする。音声通話ではプリロール後の送信音声に5秒発話がなければ `no_speech` で終了する。自動ゲイン適用前の換算で300 RMS以上の音は、種類を問わず発話とみなす。自動ゲインで増幅している間は、それより小さい音も40ミリ秒の窓で分析し、声の高さを持つ音が音色を変えながら80ミリ秒以上続けば発話とみなす。300 RMS未満では、段階的に大きくなる広帯域の雑音や、一定の電子音・休止を挟む断続音を発話に数えない。音程が連続または高速に変わる音は声と区別できず、終了を取り消す場合がある。判定は入力フレームの長さに依存しない。プリロール内の音は80ミリ秒に数えない。手動発信は `wakePreRollBytes = null`。ライブの開始待ちバッファが上限を超えた場合は `WakeWordBacklogException` となる。検出器の再待機前に通話の終了を確認する。
 
 ## 終了と接続の扱い
 
@@ -84,5 +84,5 @@ suspend fun talk(store: GadgetStateStore, vmId: String, threadId: String?): Stri
 
 ## 音声ターン制御と返答ポーズ中の半二重保持
 
-- `RealtimeVoiceCall` の開始前に `setTurnListener(VoiceTurnListener)` を登録すると、有効な発話が受理された時点で `onInputCommitted(VoiceTurn)`、対象ターンの処理と可聴音声の再生が完了した時点で `onPlaybackCompleted(VoiceTurn)` を受け取れる。応答の作成通知がターン開始より先に届いた場合も、同じ送信 ID で対応付ける。応答 ID のない応答も送信 ID ごとに区別し、別の入力への応答が完了しても通知しない。`stopInput()` は通話接続と音声出力を維持したまま以降の音声入力取得・送信を停止する（録音デバイスの解放は呼び出し側で行う）。
+- `RealtimeVoiceCall` の開始前に `setTurnListener(VoiceTurnListener)` を登録すると、有効な発話が受理された時点で `onInputCommitted(VoiceTurn)`、対象ターンの処理と可聴音声の再生が完了した時点で `onPlaybackCompleted(VoiceTurn)` を受け取れる。送信 ID が明示された別の入力への応答が完了しても、現在のターンの完了として誤通知しない。`stopInput()` は通話接続と音声出力を維持したまま以降の音声入力取得・送信を停止する（録音デバイスの解放は呼び出し側で行う）。
 - `RealtimeVoiceCall(..., holdMicDuringReplyTurn = true)` を指定すると、返答開始から終了まで文間の短い無音ポーズ中も半二重マイクゲートと `speaking` 状態を保持する（終了通知欠落時は 3 秒静穏で自動解除し、全二重や `bargeIn()` 割り込みは維持する）。

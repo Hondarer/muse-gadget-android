@@ -33,7 +33,7 @@ class RealtimeVideoCall(
     private val onEvent: (VideoCallEvent) -> Unit = {},
 ) : RealtimeCall {
     private val admission = CallAdmission(session, threadId, cleanupTimeoutSec, onRemoteCleanupFailed)
-    private val microphone = VideoInput(micThreshold)
+    private val microphone = VideoInput(micThreshold, trackSpeech = silenceTimer != null, halfDuplex = halfDuplex)
     private val idleMs = timeoutMs(idleTimeoutSec)
     private val overallMs = timeoutMs(overallTimeoutSec)
     private val graceMs = graceTimeoutMs(overallGraceSec)
