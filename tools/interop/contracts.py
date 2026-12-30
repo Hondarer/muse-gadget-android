@@ -74,11 +74,12 @@ FEATURES = [
      "WakeWordDetector WakeWordInput PreRollFrameBuffer listenForCalls selfCheck",
      "finiteAudioPausesAtCapacityAndRetainsTheLastSecondBeforeDetection liveOverflowIsExplicitAndCannotTriggerAnotherCall "
      "disablingListeningCancelsTheWakeCallAndStopsCapture failedCleanupAndCancellationStopListeningAndNoWakeNeverInvokes "
-     "feedPcmDispatchesLittleEndianSamplesAcrossSupportedRates"),
+     "feedPcmDispatchesLittleEndianSamplesAcrossSupportedRates playbackSuppressionClearsPreRollAndResumesDetectionCleanly"),
     ("",
      "",
-     "AvatarSync soundPlayCommand AndroidSoundPlayer",
-     "verify_link avatarSyncDetectsRevisionUrlMissingAndLegacyManifestChanges picksSmallestCoverOrLargestBelowAndOnlyUsableWebP onlyVmPathsAndNoQueryInjection"),
+     "AvatarSync soundPlayCommand AndroidSoundPlayer PlaybackEchoGuard",
+     "verify_link avatarSyncDetectsRevisionUrlMissingAndLegacyManifestChanges picksSmallestCoverOrLargestBelowAndOnlyUsableWebP "
+     "onlyVmPathsAndNoQueryInjection playbackEchoGuardHoldsThroughAcousticTailAndLocalChimes"),
 ]
 
 

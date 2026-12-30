@@ -139,4 +139,46 @@ class WakeWordInputTest {
         assertThrows(UnsupportedOperationException::class.java) { only24k.feedPcm(bytes, sampleRateHz = 16000) }
         assertThrows(UnsupportedOperationException::class.java) { only24k.feedPcm(bytes, sampleRateHz = 48000) }
     }
+
+    @Test fun playbackSuppressionClearsPreRollAndResumesDetectionCleanly() = runBlocking {
+        val transitions = mutableListOf<Boolean>()
+        val detector = object : WakeDetector {
+            private var suppressedState: Boolean = false
+            override val isSuppressed: Boolean
+                get() = suppressedState
+            var fed = 0
+            override fun reset() { suppressedState = false; fed = 0 }
+            override fun setSuppressed(suppressed: Boolean) {
+                if (suppressedState != suppressed) {
+                    suppressedState = suppressed
+                    fed = 0
+                    transitions += suppressed
+                }
+            }
+            override fun feed24k(pcm24k: ShortArray, frames: Int): Boolean {
+                assertFalse("detector must not be fed while suppressed", isSuppressed)
+                return ++fed == 3
+            }
+        }
+        // Frames 0..1 pre-playback, frames 2..4 during own-sound playback (suppressed), frames 5..8 post-playback.
+        var index = 0
+        val frames = ArrayDeque(List(9) { i -> ByteArray(1920) { i.toByte() } })
+        val reason = detector.listenForCalls(
+            source = { frames.removeFirstOrNull()?.also { index++ } },
+            realtime = false,
+            isSuppressed = { index in 3..5 },
+        ) { input ->
+            // Pre-roll from before/during playback was cleared; only post-playback frames 5, 6, 7 (3 * 1920 B) remain, followed by frame 8.
+            assertEquals(3 * 1920, input.preRollBytes)
+            val received = mutableListOf<Int>()
+            while (true) {
+                val pcm = input.nextFrame() ?: break
+                received += pcm.first().toInt()
+            }
+            assertEquals(listOf(5, 6, 7, 8), received)
+            "remote_stop"
+        }
+        assertEquals("remote_stop", reason)
+        assertEquals(listOf(true, false), transitions)
+    }
 }

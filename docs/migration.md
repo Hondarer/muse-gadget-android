@@ -5,7 +5,7 @@
 ## Hey Muse の感度調整
 
 従来の `WakeSensitivity` 3段階は引き続き使える。個別の閾値を指定する場合は
-`WakeWordDetector.resetWithThreshold(0.13f)` で判定履歴を消去するか、`setThreshold(0.13f)` で `microfrontend` の環境ノイズ推定とストリーミング状態を保ったまま閾値だけを更新する（現在値は `threshold` で取得できる）。値は 0 より大きく 1 未満で、低いほど誤検知が増える可能性がある。以降の `reset()` でも指定値を維持する。
+`WakeWordDetector.resetWithThreshold(0.13f)` で判定履歴を消去するか、`setThreshold(0.13f)` で `microfrontend` の環境ノイズ推定とストリーミング状態を保ったまま閾値だけを更新する（テスト再計測時などにノイズ推定を保ったまま5回平均窓と検知後の抑止期間・ピーク値だけを消すには `resetWindow(threshold)` を使う。現在値は `threshold` で取得できる）。また、`sound.play` やチャイム等の自端末再生音による自己発火・ノイズ推定汚染を防ぐには `setSuppressed(true / false)`（`listenForCalls` では `isSuppressed = { echoGuard.isActive(soundPlayer) }`）を使う。値は 0 より大きく 1 未満で、低いほど誤検知が増える可能性がある。以降の `reset()` でも指定値を維持する。
 
 `takePeakWindowMean()` は前回の読み取りまたはリセット以降、検知判定の対象になった直近5回の推論スコアの平均の最大値を返す。検知直後の抑止期間と5回に満たない区間は集計せず、対象がなければ 0 を返す。単発の最大値を返す `takePeakScore()` とは別々に読み取れる。検知の成否には `feed16k()`・`feed24k()`・`feed48k()` または `feedPcm(pcmLe, sampleRateHz)` の戻り値を使う。`AndroidMic24kCapture.nextCapturedFrame()` の `nativePcm` と `nativeSampleRate` を `feedPcm` に渡すと、16 kHz / 48 kHz マイクでも 24 kHz を経由しない 1 段の信号経路で推論できる。
 
@@ -71,7 +71,7 @@ suspend fun talk(store: GadgetStateStore, vmId: String, threadId: String?): Stri
 ## 再設定と効果音
 
 - BLE の再設定に限り `start(force = true)` を使う。既定は現在の接続での確認。Wi-Fi 設定をアプリに委ねるときは `mode = ProvisioningMode.CONFIGURE_WIFI` と `wifiSetup` を同時に渡す。`TOKENS_ONLY` は接続確認を行わないため `SavedPairing.vmVerifiedAtSetup` が false になる。
-- 独自の `SoundPlayer` は `interruptions: Long` を持ち、通話開始・消音・停止で増やす。`play(mp3, limitMs, beforeStart)` の準備完了後、再生直前に `beforeStart()` を呼ぶ。消音時は `State.MUTED` を返す。MP3 の上限は 512 KiB、ダウンロードは45秒、再生は30秒。取得が終わるまでの中断でも古い音を再生しない。
+- 独自の `SoundPlayer` は `interruptions: Long` を持ち、通話開始・消音・停止で増やす。`play(mp3, limitMs, beforeStart)` の準備完了後、再生直前に `beforeStart()` を呼ぶ。消音時は `State.MUTED` を返す。`AndroidSoundPlayer.isPlayingOrInEchoTail()` および `PlaybackEchoGuard` で再生中＋終了後の残響時間（既定 220 ms）を一貫して判定できる。MP3 の上限は 512 KiB、ダウンロードは45秒、再生は30秒。取得が終わるまでの中断でも古い音を再生しない。
 
 ## Voice silence limits
 

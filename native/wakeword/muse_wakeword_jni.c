@@ -24,6 +24,7 @@ typedef struct {
     muse_ww_resampler24_t *resampler;
     muse_ww_resampler48_t *resampler48;
     int last_rate;
+    bool suppressed;
     float peak_score;
     float peak_mean;
     uint8_t *model; /* ww_runner borrows this until destroy. */
@@ -169,11 +170,79 @@ Java_jp_nuits_muse_wakeword_MuseWakeWordNative_nativeReset(
     muse_ww_resampler24_reset(ctx->resampler);
     muse_ww_resampler48_reset(ctx->resampler48);
     ctx->last_rate = 0;
+    ctx->suppressed = false;
+    ww_runner_set_suppressed(ctx->runner, false);
     ww_runner_reset(ctx->runner);
     if (threshold > 0.0f) muse_ww_detector(ctx->runner)->cutoff = threshold;
     ctx->peak_score = 0.0f;
     ctx->peak_mean = 0.0f;
     return ww_runner_ok(ctx->runner) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_jp_nuits_muse_wakeword_MuseWakeWordNative_nativeResetWindow(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jfloat threshold
+) {
+    (void)env;
+    (void)clazz;
+    jni_ww_ctx_t *ctx = (jni_ww_ctx_t *)(uintptr_t)handle;
+    if (ctx == NULL || ctx->runner == NULL) {
+        return JNI_FALSE;
+    }
+    if (threshold != 0.0f && !(threshold > 0.0f && threshold < 1.0f)) {
+        return JNI_FALSE;
+    }
+    ww_detector_t *det = muse_ww_detector(ctx->runner);
+    ww_detector_reset(det);
+    if (threshold > 0.0f) det->cutoff = threshold;
+    ctx->peak_score = 0.0f;
+    ctx->peak_mean = 0.0f;
+    return ww_runner_ok(ctx->runner) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_jp_nuits_muse_wakeword_MuseWakeWordNative_nativeSetSuppressed(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jboolean suppressed
+) {
+    (void)env;
+    (void)clazz;
+    jni_ww_ctx_t *ctx = (jni_ww_ctx_t *)(uintptr_t)handle;
+    if (ctx == NULL || ctx->runner == NULL || ctx->resampler == NULL || ctx->resampler48 == NULL) {
+        return JNI_FALSE;
+    }
+    bool want = suppressed == JNI_TRUE;
+    if (ctx->suppressed == want) {
+        return ww_runner_ok(ctx->runner) ? JNI_TRUE : JNI_FALSE;
+    }
+    ctx->suppressed = want;
+    muse_ww_resampler24_reset(ctx->resampler);
+    muse_ww_resampler48_reset(ctx->resampler48);
+    ctx->last_rate = 0;
+    ctx->peak_score = 0.0f;
+    ctx->peak_mean = 0.0f;
+    ww_runner_set_suppressed(ctx->runner, want);
+    if (!want) {
+        ww_runner_reset(ctx->runner);
+    }
+    return ww_runner_ok(ctx->runner) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_jp_nuits_muse_wakeword_MuseWakeWordNative_nativeIsSuppressed(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle
+) {
+    (void)env;
+    (void)clazz;
+    jni_ww_ctx_t *ctx = (jni_ww_ctx_t *)(uintptr_t)handle;
+    return (ctx != NULL && ctx->suppressed) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jboolean JNICALL
@@ -234,6 +303,9 @@ Java_jp_nuits_muse_wakeword_MuseWakeWordNative_nativeFeed16k(
     if (frames > len) {
         return -1;
     }
+    if (ctx->suppressed) {
+        return 0;
+    }
     jshort *in_ptr = (*env)->GetShortArrayElements(env, pcm16k, NULL);
     if (in_ptr == NULL) {
         return -1;
@@ -287,6 +359,9 @@ Java_jp_nuits_muse_wakeword_MuseWakeWordNative_nativeFeed24k(
     jsize len = (*env)->GetArrayLength(env, pcm24k);
     if (frames > len) {
         return -1;
+    }
+    if (ctx->suppressed) {
+        return 0;
     }
     jshort *in_ptr = (*env)->GetShortArrayElements(env, pcm24k, NULL);
     if (in_ptr == NULL) {
@@ -350,6 +425,9 @@ Java_jp_nuits_muse_wakeword_MuseWakeWordNative_nativeFeed48k(
     jsize len = (*env)->GetArrayLength(env, pcm48k);
     if (frames > len) {
         return -1;
+    }
+    if (ctx->suppressed) {
+        return 0;
     }
     jshort *in_ptr = (*env)->GetShortArrayElements(env, pcm48k, NULL);
     if (in_ptr == NULL) {

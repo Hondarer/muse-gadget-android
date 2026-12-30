@@ -10,4 +10,33 @@ class SoundPlayTest {
             assertThrows(IllegalArgumentException::class.java) { soundPath(path) }
         }
     }
+
+    @Test fun playbackEchoGuardHoldsThroughAcousticTailAndLocalChimes() {
+        val guard = PlaybackEchoGuard(echoTailMs = 220L)
+        assertFalse(guard.isActive(busy = false, nowElapsedMs = 0L))
+        assertTrue(guard.isActive(busy = true, nowElapsedMs = 1_000L))
+        assertTrue(guard.isActive(busy = false, nowElapsedMs = 1_219L))
+        assertFalse(guard.isActive(busy = false, nowElapsedMs = 1_220L))
+
+        val fakePlayer = object : SoundPlayer {
+            var current = SoundPlayer.State.IDLE
+            override val state get() = current
+            override val interruptions = 0L
+            override suspend fun play(mp3: ByteArray, limitMs: Int, beforeStart: () -> Unit) = 0
+        }
+        fakePlayer.current = SoundPlayer.State.BUSY
+        assertTrue(guard.isActive(fakePlayer, nowElapsedMs = 2_000L))
+        fakePlayer.current = SoundPlayer.State.IDLE
+        assertTrue(guard.isActive(fakePlayer, nowElapsedMs = 2_219L))
+        assertFalse(guard.isActive(fakePlayer, nowElapsedMs = 2_220L))
+
+        guard.suppressFor(durationMs = 340L, nowElapsedMs = 3_000L)
+        assertTrue(guard.isActive(fakePlayer, nowElapsedMs = 3_339L))
+        assertFalse(guard.isActive(fakePlayer, nowElapsedMs = 3_340L))
+
+        guard.suppressFor(durationMs = 500L, nowElapsedMs = 4_000L)
+        guard.clear()
+        assertFalse(guard.isActive(fakePlayer, nowElapsedMs = 4_010L))
+        assertThrows(IllegalArgumentException::class.java) { PlaybackEchoGuard(-1L) }
+    }
 }

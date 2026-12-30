@@ -34,11 +34,19 @@ class WakeWordInput internal constructor(private val queue: PreRollFrameBuffer) 
         source: suspend () -> ByteArray?,
         realtime: Boolean,
         wake: CompletableDeferred<Boolean>,
+        isSuppressed: () -> Boolean = { false },
     ) {
         try {
             while (true) {
                 val pcm = source() ?: break
                 if (!wake.isCompleted) {
+                    val suppressed = isSuppressed()
+                    detector.setSuppressed(suppressed)
+                    if (suppressed) {
+                        queue.reset()
+                        yield()
+                        continue
+                    }
                     queue.pushFrame(pcm, 0)
                     if (detector.feedPcm(pcm, sampleRateHz = 24000)) {
                         queue.startCapture()
@@ -70,6 +78,7 @@ suspend fun WakeDetector.listenForCalls(
     source: suspend () -> ByteArray?,
     realtime: Boolean,
     wakeTimeoutMs: Long? = null,
+    isSuppressed: () -> Boolean = { false },
     onWake: suspend (WakeWordInput) -> String,
 ): String {
     require(wakeTimeoutMs == null || wakeTimeoutMs > 0)
@@ -79,7 +88,7 @@ suspend fun WakeDetector.listenForCalls(
         val reason = coroutineScope {
             val input = WakeWordInput(PreRollFrameBuffer())
             val wake = CompletableDeferred<Boolean>()
-            val reader = launch { input.capture(this@listenForCalls, source, realtime, wake) }
+            val reader = launch { input.capture(this@listenForCalls, source, realtime, wake, isSuppressed) }
             try {
                 val found = if (wakeTimeoutMs == null) wake.await() else withTimeout(wakeTimeoutMs) { wake.await() }
                 if (!found) return@coroutineScope null

@@ -27,6 +27,15 @@ object MuseWakeWordNative {
     external fun nativeReset(handle: Long, threshold: Float): Boolean
 
     @JvmStatic
+    external fun nativeResetWindow(handle: Long, threshold: Float): Boolean
+
+    @JvmStatic
+    external fun nativeSetSuppressed(handle: Long, suppressed: Boolean): Boolean
+
+    @JvmStatic
+    external fun nativeIsSuppressed(handle: Long): Boolean
+
+    @JvmStatic
     external fun nativeSetThreshold(handle: Long, threshold: Float): Boolean
 
     @JvmStatic
@@ -50,6 +59,11 @@ object MuseWakeWordNative {
 
 interface WakeDetector {
     fun reset()
+
+    val isSuppressed: Boolean
+        get() = false
+
+    fun setSuppressed(suppressed: Boolean) {}
 
     fun feed16k(pcm16k: ShortArray, frames: Int = pcm16k.size): Boolean =
         throw UnsupportedOperationException("16 kHz input is not supported by this detector")
@@ -94,6 +108,27 @@ class WakeWordDetector(
             check(handle != 0L) { "WakeWordDetector is closed" }
             MuseWakeWordNative.nativeGetThreshold(handle)
         }
+
+    /** True while self-playback suppression is active (`ww_runner_set_suppressed`). */
+    override val isSuppressed: Boolean
+        get() = synchronized(lock) {
+            check(handle != 0L) { "WakeWordDetector is closed" }
+            MuseWakeWordNative.nativeIsSuppressed(handle)
+        }
+
+    /**
+     * Suppresses wake-word detection during the gadget's own speaker playback (such as `sound.play`
+     * or chimes), clearing streaming state on entry and resetting cleanly on exit while preserving
+     * [threshold], matching the official firmware's `muse_wakeword_set_playback` contract.
+     */
+    override fun setSuppressed(suppressed: Boolean) {
+        synchronized(lock) {
+            check(handle != 0L) { "WakeWordDetector is closed" }
+            if (!MuseWakeWordNative.nativeSetSuppressed(handle, suppressed)) {
+                throw IllegalStateException("Hey Muse native suppression update failed")
+            }
+        }
+    }
 
     override fun feed16k(pcm16k: ShortArray, frames: Int): Boolean =
         feedShorts(pcm16k, frames, MuseWakeWordNative::nativeFeed16k)
@@ -195,6 +230,21 @@ class WakeWordDetector(
         }
     }
 
+    /**
+     * Clears the five-inference probability window, post-wake refractory hold, and peak registers
+     * while preserving the microfrontend room noise floor estimate and streaming model state.
+     * Pass [threshold] in `(0, 1)` to update the cutoff at the same time, or `0f` to keep [threshold].
+     */
+    fun resetWindow(threshold: Float = 0f) {
+        require(threshold == 0f || (threshold > 0f && threshold < 1f))
+        synchronized(lock) {
+            check(handle != 0L) { "WakeWordDetector is closed" }
+            if (!MuseWakeWordNative.nativeResetWindow(handle, threshold)) {
+                throw IllegalStateException("Hey Muse native window reset failed")
+            }
+        }
+    }
+
     private fun resetRunner(threshold: Float) {
         synchronized(lock) {
             check(handle != 0L) { "WakeWordDetector is closed" }
@@ -235,6 +285,12 @@ class WakeWordDetector(
                     ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().put(audio)
                     resetRunner(0.22f)
                     check(!feedPcm(bytes, sampleRateHz = rate)) { "Wake signal detected on PCM byte self-test ($rate Hz)" }
+                    setSuppressed(true)
+                    check(isSuppressed) { "Expected detector suppression to engage" }
+                    check(!feedPcm(bytes, sampleRateHz = rate)) { "Suppressed detector must not trigger ($rate Hz)" }
+                    setSuppressed(false)
+                    check(!isSuppressed) { "Expected detector suppression to clear" }
+                    resetWindow(0.22f)
                 }
             } finally {
                 resetRunner(if (savedCutoff > 0f && savedCutoff < 1f) savedCutoff else 0f)
