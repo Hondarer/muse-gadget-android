@@ -33,6 +33,7 @@
 | `--wake-word`、`--wake-model`、`--wake-sensitivity`、`--wake-timeout` | `WakeWordDetector`、`listenForCalls`。起動語を使わない場合は検出器を起動しない。 |
 | `--video-out`、`--video-player` | `VideoStream`、`VideoOutputs`、`AndroidH264SurfaceDecoder`。外部プレイヤーの生成・回収は行わない。 |
 | Linux の例と ESP32 | 外部リングの HTTP 受信とコマンド監査のサンプルは各利用アプリの処理。投稿は `sendChat`、許可判定は `Command` のハンドラーで行う。ESP32 のチャット・効果音・アバター・起動語などの通信とデータ形式を追跡する。 |
+| ESP32 のアバター表示 | Android では `AvatarSync` が静止画とクリップを同期し、`AvatarAssets` で利用アプリにファイルを渡す。描画はアプリが担う。LVGL の画面更新中に同じフレームを保持する処理と、解放後の PSRAM 容量に応じたデコードの再試行は ESP32 固有。 |
 
 MCU の中継、別製品のスマホアプリ、ボードごとの入出力・描画、OS ごとのインストール手順やサービス定義は配布する AAR に含めない。VM のデータに対する HTTP 要求と、Android 端末のファイル操作は別の権限を持つ。
 
