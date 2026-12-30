@@ -1,6 +1,8 @@
 package jp.nuits.muse.rtc
 
 import jp.nuits.muse.protocol.VoicePcmSource
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
@@ -125,6 +127,110 @@ class VideoStreamTest {
         assertTrue(frames(false, 0, 1000, audio).all { it.contentEquals(ByteArray(1920)) })
         assertThrows(IllegalArgumentException::class.java) { VideoInput(32768) }
         assertThrows(IllegalArgumentException::class.java) { frames(true, 0, 0, byteArrayOf(1)) }
+    }
+
+    @Test fun videoInputAutoGainSpeechDetectionIsInvariantToInputSplitting() {
+        // 20 ms at 24 kHz = 480 samples (960 bytes).
+        // First 10 ms at 5x scale (amp = 380 -> raw 76), second 10 ms at 1x scale (amp = 76 -> raw 76).
+        // Overall frame RMS ~ 274; effective scale = sqrt((25 + 1) / 2) = sqrt(13) ~ 3.606.
+        // Effective threshold = 120 * sqrt(13) = 433 > 274 -> neither split nor combined should false-trigger.
+        fun makeHalf(amp: Int): ByteArray {
+            val out = ByteArray(480) // 240 samples = 10 ms at 24 kHz
+            val buf = java.nio.ByteBuffer.wrap(out).order(java.nio.ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+            for (i in 0 until 240) {
+                val s = (amp * kotlin.math.sin(2.0 * Math.PI * 420.0 * i / 24000.0)).toInt().toShort()
+                buf.put(i, s)
+            }
+            return out
+        }
+
+        val firstHalf = makeHalf(380)
+        val secondHalf = makeHalf(76)
+        val combined20ms = firstHalf + secondHalf
+        val combinedScale = kotlin.math.sqrt(13.0)
+
+        fun runWithChunks(chunks: List<Pair<ByteArray, Double>>): Pair<List<Boolean>, Int> {
+            val speech = mutableListOf<Boolean>()
+            var activeCalls = 0
+            val source = object : VoicePcmSource {
+                private var idx = 0
+                private var scale = 1.0
+                override val autoGainScale get() = scale
+                override suspend fun nextFrame(): ByteArray? {
+                    if (idx >= chunks.size) return null
+                    val (pcm, sc) = chunks[idx++]
+                    scale = sc
+                    return pcm
+                }
+            }
+            runBlocking {
+                var emitted = 0
+                try {
+                    withTimeout(2000) {
+                        VideoInput(0).pump(
+                            source,
+                            realtime = true,
+                            gated = { false },
+                            level = { _, sp -> speech.add(sp) },
+                            onActive = { activeCalls++ },
+                        ) {
+                            if (++emitted == 4) throw Done()
+                        }
+                    }
+                } catch (_: Done) {
+                }
+            }
+            return speech to activeCalls
+        }
+
+        val wholeChunks = List(4) { combined20ms to combinedScale }
+        val splitChunks = List(4) { listOf(firstHalf to 5.0, secondHalf to 1.0) }.flatten()
+        val (wholeSpeech, wholeActive) = runWithChunks(wholeChunks)
+        val (splitSpeech, splitActive) = runWithChunks(splitChunks)
+        assertEquals(listOf(false, false, false, false), wholeSpeech)
+        assertEquals(wholeSpeech, splitSpeech)
+        assertEquals(0, wholeActive)
+        assertEquals(wholeActive, splitActive)
+    }
+
+    @Test fun videoPlaybackRemainsActiveWhileLastAudibleFrameIsBeingWritten() = runBlocking {
+        val link = jp.nuits.muse.protocol.LinkSession(
+            "localhost", "vm", "tok",
+            jp.nuits.muse.protocol.DeviceDescription("gadget-112233", "Test", "1"),
+        )
+        val sinkH264 = object : VideoH264Sink {
+            override val needsKeyframe = false
+            override fun writeUnit(accessUnit: ByteArray, size: Pair<Int, Int>?) {}
+        }
+        val call = RealtimeVideoCall(link, "gadget-112233", sinkH264)
+        val writeEntered = CountDownLatch(1)
+        val releaseWrite = CountDownLatch(1)
+        val audioSink = object : jp.nuits.muse.protocol.VoicePcmSink {
+            override val queueCapacityBytes = 1920 * 8
+            override val queuedBytes = 0
+            override fun writePcm(pcm: ByteArray): Int {
+                writeEntered.countDown()
+                check(releaseWrite.await(3, TimeUnit.SECONDS))
+                return pcm.size
+            }
+            override fun flushPcm() = 0
+        }
+        val audible48k = ByteArray(3840) { if (it % 2 == 0) 0 else 20 } // > 300 RMS
+        call.onInboundAudio48k(audible48k)
+
+        val playJob = launch(Dispatchers.IO) {
+            call.play(audioSink, live = true)
+        }
+        try {
+            assertTrue(writeEntered.await(2, TimeUnit.SECONDS))
+            // Queue is already empty while writePcm is blocked, yet isPlaybackActive must stay true.
+            assertTrue(call.isPlaybackActive(jp.nuits.muse.protocol.monotonicMs()))
+            releaseWrite.countDown()
+        } finally {
+            releaseWrite.countDown()
+            playJob.cancel()
+            playJob.join()
+        }
     }
 
     @Test fun rtpRejectsMalformedExtensionAndPaddingAndStapADropsWholeUnit() {

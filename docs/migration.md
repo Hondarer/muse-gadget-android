@@ -5,7 +5,7 @@
 ## Hey Muse の感度調整
 
 従来の `WakeSensitivity` 3段階は引き続き使える。個別の閾値を指定する場合は
-`WakeWordDetector.resetWithThreshold(0.13f)` で判定履歴を消去するか、`setThreshold(0.13f)` で `microfrontend` の環境ノイズ推定とストリーミング状態を保ったまま閾値だけを更新する（テスト再計測時などにノイズ推定を保ったまま5回平均窓と検知後の抑止期間・ピーク値だけを消すには `resetWindow(threshold)` を使う。現在値は `threshold` で取得できる）。また、`sound.play` やチャイム等の自端末再生音による自己発火・ノイズ推定汚染を防ぐには `setSuppressed(true / false)`（`listenForCalls` では `isSuppressed = { echoGuard.isActive(soundPlayer) }`）を使う。値は 0 より大きく 1 未満で、低いほど誤検知が増える可能性がある。以降の `reset()` でも指定値を維持する。
+`WakeWordDetector.resetWithThreshold(0.13f)` で推論状態・判定履歴をまとめて消去するか、`setThreshold(0.13f)` で `microfrontend` の環境ノイズ推定とストリーミング状態を保ったまま閾値だけを更新する（テスト計測の開始前など、通常待機へ戻さない範囲でノイズ推定を保ったまま5回平均窓と検知後の抑止期間・ピーク値だけを消すには `resetWindow(threshold)` を使う。感度調整から通常待機へ戻す境界や連続再試行では、直前の発話による再発火を防ぐため `resetWithThreshold(threshold)` で推論状態を含めて初期化する。現在値は `threshold` で取得できる）。また、`sound.play` やチャイム等の自端末再生音による自己発火・ノイズ推定汚染を防ぐには `setSuppressed(true / false)`（`listenForCalls` では `isSuppressed = { echoGuard.isActive(soundPlayer) }`）を使う。値は 0 より大きく 1 未満で、低いほど誤検知が増える可能性がある。以降の `reset()` でも指定値を維持する。
 
 `takePeakWindowMean()` は前回の読み取りまたはリセット以降、検知判定の対象になった直近5回の推論スコアの平均の最大値を返す。検知直後の抑止期間と5回に満たない区間は集計せず、対象がなければ 0 を返す。単発の最大値を返す `takePeakScore()` とは別々に読み取れる。検知の成否には `feed16k()`・`feed24k()`・`feed48k()` または `feedPcm(pcmLe, sampleRateHz)` の戻り値を使う。`AndroidMic24kCapture.nextCapturedFrame()` の `nativePcm` と `nativeSampleRate` を `feedPcm` に渡すと、16 kHz / 48 kHz マイクでも 24 kHz を経由しない 1 段の信号経路で推論できる。
 
@@ -57,7 +57,7 @@ suspend fun talk(store: GadgetStateStore, vmId: String, threadId: String?): Stri
 
 起動語で通話を開始すると、誤検出でも通話が終わるまでマイク入力が送られる。待機を無効にしたときに発信準備と通話も中止できるよう、`onWake` から同じコルーチンで通話を実行し、`listenForCalls` のジョブをキャンセルして終了を待つ。
 
-`onWake` の中で VM と所有者を再確認する。入力には `WakeWordInput.nextFrame()` と `backlogBytes()` を渡し、`wakePreRollBytes` に `preRollBytes` を指定する。起動語を除いた場合も値は 0 とする。音声通話ではプリロール後の送信音声に5秒発話がなければ `no_speech` で終了する。手動発信は `wakePreRollBytes = null`。ライブの開始待ちバッファが上限を超えた場合は `WakeWordBacklogException` となる。検出器の再待機前に通話の終了を確認する。
+`onWake` の中で VM と所有者を再確認する。入力には `WakeWordInput.nextFrame()`・`backlogBytes()`・`autoGainScale` を渡し（`listenForCalls` には `autoGainScale = { mic.autoGainScale }` を渡す）、`wakePreRollBytes` に `preRollBytes` を指定する。起動語を除いた場合も値は 0 とする。音声通話ではプリロール後の送信音声に5秒発話がなければ `no_speech` で終了する。手動発信は `wakePreRollBytes = null`。ライブの開始待ちバッファが上限を超えた場合は `WakeWordBacklogException` となる。検出器の再待機前に通話の終了を確認する。
 
 ## 終了と接続の扱い
 

@@ -224,6 +224,7 @@ class GadgetService(
 
     private suspend fun connect(pairing: SavedPairing, vm: MuseVmEntry, vmId: String) = coroutineScope {
         val registered = AtomicReference<Long?>()
+        val unpaired = AtomicBoolean(false)
         val stop = CompletableDeferred<Unit>()
         val link = LinkSession(
             ServerHosts.noiseHost(pairing.noiseHost), vmId, vm.vmAuthToken, device.copy(nodeId = pairing.nodeId),
@@ -237,6 +238,7 @@ class GadgetService(
                 onEvent(ServiceEvent.Registered(vmId, name))
             },
             onUnpaired = {
+                unpaired.set(true)
                 rejected = pairing
                 rejectedHold = false
                 runCatching { store.reject(pairing, hold = false) }
@@ -253,7 +255,7 @@ class GadgetService(
         }
         val outcome = try {
             var result: LinkOutcome? = null
-            while (result == null && link.isOwned()) {
+            while (result == null && !unpaired.get() && link.isOwned()) {
                 result = withTimeoutOrNull(1000) {
                     select {
                         connection.onAwait { it }
@@ -261,7 +263,11 @@ class GadgetService(
                     }
                 }
             }
-            result ?: LinkOutcome.STOPPED
+            when {
+                unpaired.get() -> LinkOutcome.UNPAIRED
+                result != null -> result
+                else -> LinkOutcome.STOPPED
+            }
         } finally {
             current = null
             stop.complete(Unit)

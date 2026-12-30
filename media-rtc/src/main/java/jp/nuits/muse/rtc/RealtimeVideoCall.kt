@@ -69,6 +69,7 @@ class RealtimeVideoCall(
     private val playbackLock = Any()
     private val playbackQueue = ArrayDeque<Pair<ByteArray, Boolean>>()
     private var playbackBytes = 0
+    private var writingAudible = false
 
     @Volatile
     private var speechEndMs = 0L
@@ -89,6 +90,7 @@ class RealtimeVideoCall(
         synchronized(playbackLock) {
             playbackQueue.clear()
             playbackBytes = 0
+            writingAudible = false
         }
         playingUntilMs = monotonicMs() - 300
         speechEndMs = 0L
@@ -132,6 +134,7 @@ class RealtimeVideoCall(
             synchronized(playbackLock) {
                 playbackQueue.clear()
                 playbackBytes = 0
+                writingAudible = false
             }
             try {
                 sink.flushPcm()
@@ -272,12 +275,15 @@ class RealtimeVideoCall(
         }
     }
 
+    internal fun isPlaybackActive(now: Long): Boolean =
+        now < playingUntilMs || synchronized(playbackLock) { writingAudible || playbackQueue.any { it.second } }
+
     private suspend fun watch(rtc: RtcMediaSession, started: Long): String {
         while (true) {
             checkOwner()
             val now = monotonicMs()
             if (rtc.lost.isCompleted || now - rtc.lastMediaMs.get() > mediaMs) return "media_lost"
-            val playing = now < playingUntilMs || synchronized(playbackLock) { playbackQueue.any { it.second } }
+            val playing = isPlaybackActive(now)
             val overallBusy = playing || (speechEndMs > 0L && now < speechEndMs + OVERALL_REPLY_SETTLE_MS)
             if (overallDue(now - started, overallMs, overallBusy, graceMs)) return "overall_timeout"
             if (silenceTimer?.expired(playing, now) ?: (!playing && now - activityMs >= idleMs)) return "idle_timeout"
@@ -285,7 +291,7 @@ class RealtimeVideoCall(
         }
     }
 
-    private fun onInboundAudio48k(pcm48: ByteArray) {
+    internal fun onInboundAudio48k(pcm48: ByteArray) {
         val pcm24 = downsampler.feed(pcm48)
         var offset = 0
         while (offset < pcm24.size) {
@@ -305,7 +311,7 @@ class RealtimeVideoCall(
         }
     }
 
-    private suspend fun play(sink: VoicePcmSink, live: Boolean): Nothing {
+    internal suspend fun play(sink: VoicePcmSink, live: Boolean): Nothing {
         var speaking = false
         var deadline = monotonicMs()
         while (true) {
@@ -314,7 +320,10 @@ class RealtimeVideoCall(
                 val first = playbackQueue.peekFirst()
                 if (first == null || sink.queueCapacityBytes > 0 &&
                     sink.queuedBytes + first.first.size > sink.queueCapacityBytes) null
-                else playbackQueue.removeFirst().also { playbackBytes -= it.first.size }
+                else playbackQueue.removeFirst().also {
+                    playbackBytes -= it.first.size
+                    writingAudible = it.second
+                }
             }
             if (item == null) {
                 if (speaking && monotonicMs() >= playingUntilMs) {
@@ -328,23 +337,28 @@ class RealtimeVideoCall(
             val (pcm, audible) = item
             val duration = pcm.size * 1000L / (RealtimeVoiceCall.SAMPLE_RATE * 2)
             var reportedQueued: Int? = null
+            var now = monotonicMs()
             try {
-                val writtenQueued = sink.writePcm(pcm)
-                if (sink.queueCapacityBytes > 0) reportedQueued = writtenQueued
-            } catch (e: IOException) {
-                if (!live) throw e
-                playbackError = e
-            }
-            val now = monotonicMs()
-            val heldMs = if (reportedQueued != null) {
-                reportedQueued.coerceAtLeast(0).toLong() * 1000L / (RealtimeVoiceCall.SAMPLE_RATE * 2)
-            } else duration
-            if (audible) {
-                val outLatency = safeDeviceLatencyMs { sink.outputLatencyMs }
-                val finished = now + heldMs + outLatency
-                speechEndMs = maxOf(speechEndMs, finished)
-                playingUntilMs = maxOf(playingUntilMs, finished + RealtimeVoiceCall.SETTLE_MS)
-                activityMs = now
+                try {
+                    val writtenQueued = sink.writePcm(pcm)
+                    if (sink.queueCapacityBytes > 0) reportedQueued = writtenQueued
+                } catch (e: IOException) {
+                    if (!live) throw e
+                    playbackError = e
+                }
+                now = monotonicMs()
+                val heldMs = if (reportedQueued != null) {
+                    reportedQueued.coerceAtLeast(0).toLong() * 1000L / (RealtimeVoiceCall.SAMPLE_RATE * 2)
+                } else duration
+                if (audible) {
+                    val outLatency = safeDeviceLatencyMs { sink.outputLatencyMs }
+                    val finished = now + heldMs + outLatency
+                    speechEndMs = maxOf(speechEndMs, finished)
+                    playingUntilMs = maxOf(playingUntilMs, finished + RealtimeVoiceCall.SETTLE_MS)
+                    activityMs = now
+                }
+            } finally {
+                synchronized(playbackLock) { writingAudible = false }
             }
             val active = now < playingUntilMs
             if (active || speaking != active) onEvent(VideoCallEvent.AudioLevel(0, active))

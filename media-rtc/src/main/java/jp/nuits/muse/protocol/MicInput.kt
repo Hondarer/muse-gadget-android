@@ -1,5 +1,7 @@
 package jp.nuits.muse.protocol
 
+import kotlin.math.roundToInt
+
 class MicStats {
     var sentSamples = 0L
         internal set
@@ -31,6 +33,7 @@ internal class MicInput(
     val stats = if (collectStats) MicStats() else null
     private var lastSpeech: Long? = null
     private var quietBytes = speechTimeoutSec?.times(48000)
+    private var quietSpeechSamples = 0
     @Volatile var noSpeech = false
         private set
 
@@ -42,16 +45,51 @@ internal class MicInput(
         }
     }
 
-    data class Frame(val pcm: ByteArray, val rms: Int, val active: Boolean, val muted: Boolean, val capturedMs: Long)
+    data class Frame(
+        val pcm: ByteArray,
+        val rms: Int,
+        val active: Boolean,
+        val muted: Boolean,
+        val capturedMs: Long,
+        val autoGainScale: Double = 1.0,
+        val wakeSpeechThreshold: Int = 300,
+        val quietVoiced: Boolean = false,
+        val samples24k: Int = pcm.size / 2,
+    )
 
-    fun prepare(pcm: ByteArray, eof: Boolean, now: Long): Frame {
+    fun prepare(
+        pcm: ByteArray,
+        eof: Boolean,
+        now: Long,
+        autoGainScale: Double = 1.0,
+        sampleRateHz: Int = RealtimeVoiceCall.SAMPLE_RATE,
+    ): Frame {
         val rms = RealtimeVoiceCall.pcmRms(pcm)
-        val active = rms >= maxOf(300, threshold)
+        val scale = SpeechActivity.normalizeScale(autoGainScale)
+        val wakeThreshold = if (scale > 1.0) (300.0 * scale).roundToInt() else 300
+        val samples24k = if (sampleRateHz == 48000) pcm.size / 4 else pcm.size / 2
+        val quietVoiced = !eof && scale > 1.0 && (
+            rms >= SpeechActivity.thresholdFor(scale) ||
+                SpeechActivity.isQuietVoicedSpeech(pcm, sampleRateHz, rms, scale)
+            )
+        val quietConfirmed = quietVoiced && (quietSpeechSamples + samples24k >= 1920)
+        val active = rms >= maxOf(wakeThreshold, threshold) || (quietConfirmed && rms >= threshold)
         val muted = eof || rms < threshold && lastSpeech?.let { now - it <= 400 } != true
-        return Frame(if (muted && !eof) ByteArray(pcm.size) else pcm, rms, active, muted, now)
+        return Frame(
+            pcm = if (muted && !eof) ByteArray(pcm.size) else pcm,
+            rms = rms,
+            active = active,
+            muted = muted,
+            capturedMs = now,
+            autoGainScale = scale,
+            wakeSpeechThreshold = wakeThreshold,
+            quietVoiced = quietVoiced,
+            samples24k = samples24k,
+        )
     }
 
     fun gated(pcm: ByteArray, eof: Boolean = false) {
+        quietSpeechSamples = 0
         if (!eof && stats != null) {
             stats.gatedSamples += pcm.size / 2
         }
@@ -60,6 +98,11 @@ internal class MicInput(
     fun sent(frame: Frame, eof: Boolean = false, position: Long = 0) {
         // A hold can discard prepared audio before the transport accepts it.
         if (frame.active) lastSpeech = frame.capturedMs
+        quietSpeechSamples = if (!eof && !frame.muted && frame.quietVoiced) {
+            (quietSpeechSamples + frame.samples24k).coerceAtMost(1920)
+        } else {
+            0
+        }
         if (!eof && stats != null) {
             val samples = frame.pcm.size / 2
             stats.sentSamples += samples
@@ -68,7 +111,11 @@ internal class MicInput(
         }
         val left = quietBytes ?: return
         if (eof || position >= speechAfterBytes) {
-            quietBytes = if (!frame.muted && frame.rms >= 300) null else left - frame.pcm.size
+            val speechHeard = !frame.muted && (
+                frame.rms >= frame.wakeSpeechThreshold ||
+                    (frame.autoGainScale > 1.0 && quietSpeechSamples >= 1920)
+                )
+            quietBytes = if (speechHeard) null else left - frame.pcm.size
             noSpeech = quietBytes?.let { it <= 0 } == true
         }
     }

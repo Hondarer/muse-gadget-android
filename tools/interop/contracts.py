@@ -38,7 +38,7 @@ FEATURES = [
     ("service cli doctor",
      "service doctor doctor_output token_rotation",
      "GadgetService ServiceEvent RotationGate AuthRejectionGate checkCredentials diagnose",
-     "verify_linux rotateAtThreeHoursAndWaitFiveMinutesAfterRejection stopAndCancellationWaitAtMostEightSecondsForSave refusedAfterInterruptedRotationKeepsOnlyANote reconnectWakeAndOwnerChangesRevokeOldSessions"),
+     "verify_linux rotateAtThreeHoursAndWaitFiveMinutesAfterRejection stopAndCancellationWaitAtMostEightSecondsForSave refusedAfterInterruptedRotationKeepsOnlyANote reconnectWakeAndOwnerChangesRevokeOldSessions slowTeardownAfterUnpairedNotificationPreservesUnpairedDisconnectOutcome"),
     ("device_guide commands executor",
      "command_guard commands executor",
      "Command CommandDispatcher DeviceDescription CommandSlots deviceHealth",
@@ -66,20 +66,24 @@ FEATURES = [
      "sustainedAmbientElevationRelevelsAfterHoldAndTapImpulseRecoversWithinSettle "
      "lastFrameAutoGainScaleTracksEffectivePerFrameBoostDuringMidFrameDucking "
      "autoGainScalingSeparatesAmbientRisesFromSpeechTimeoutWhileDetectingQuietSpeech "
+     "quietSyllableModulatedVoicedSpeechAvoidsFiveSecondSilenceExpiry "
+     "standardWakeMicInputPreservesFiveSecondNoSpeechAcrossAutoGainAmbientRises "
      "captureDefersMicrophoneProbeAndAudioRecordUntilFirstRead"),
     ("rtc video_call voice_video",
      "rtc_media_dns rtc_rtp rtc_srtp video_call",
      "RealtimeVideoCall RtcMediaSession RtcJoin AndroidH264SurfaceDecoder VideoStream VideoOutputs VideoInput",
      "rtcJoinAndStunAndH264DepacketizerWork rtpRejectsMalformedExtensionAndPaddingAndStapADropsWholeUnit mediaDnsFallbackUsesAdvertisedAddressesAndFailsWithoutThem "
      "advertisedIceCanWinWhileDnsIsBlocked stalledDnsCannotExtendIceTimeout dnsAndJoinStartOnlyOnePathPerAddress tcpLossDuringIceSetupCannotReturnADeadPath "
-     "exerciseVideo verify_official_video oneBrokenSinkDoesNotStopOthers finitePcmDoesNotLoseASampleAndContinuesAfterEof videoRetainsQuietAudioAfterSentSpeech"),
+     "exerciseVideo verify_official_video oneBrokenSinkDoesNotStopOthers finitePcmDoesNotLoseASampleAndContinuesAfterEof videoRetainsQuietAudioAfterSentSpeech "
+     "videoInputAutoGainSpeechDetectionIsInvariantToInputSplitting videoPlaybackRemainsActiveWhileLastAudibleFrameIsBeingWritten"),
     ("wakeword wakeword_input wakeword_check",
      "wakeword_catch_up wakeword_check wakeword_cli wakeword_esp32_sync wakeword_input wakeword_setup",
      "WakeWordDetector WakeWordInput PreRollFrameBuffer BufferedPcmFrame listenForCalls selfCheck",
      "finiteAudioPausesAtCapacityAndRetainsTheLastSecondBeforeDetection liveOverflowIsExplicitAndCannotTriggerAnotherCall "
      "disablingListeningCancelsTheWakeCallAndStopsCapture failedCleanupAndCancellationStopListeningAndNoWakeNeverInvokes "
      "feedPcmDispatchesLittleEndianSamplesAcrossSupportedRates playbackSuppressionClearsPreRollAndResumesDetectionCleanly "
-     "preRollFrameBufferPreservesPerFrameAutoGainScaleAcrossTrimAndPoll"),
+     "preRollFrameBufferPreservesPerFrameAutoGainScaleAcrossTrimAndPoll "
+     "listenForCallsPropagatesPerFrameAutoGainScaleThroughWakeWordInput"),
     ("",
      "",
      "AvatarSync soundPlayCommand AndroidSoundPlayer PlaybackEchoGuard",

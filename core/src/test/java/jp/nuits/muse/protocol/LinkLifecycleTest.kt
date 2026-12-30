@@ -205,10 +205,14 @@ class LinkLifecycleTest {
             while (socket.sends <= sendsBefore) delay(10)
         }
 
-        // Post-handshake text frame is ignored; oversized binary frame closes with 1009.
+        // Post-handshake small text frame is ignored; oversized text & binary frames close with 1009.
         val listener = link.SocketListener(CompletableDeferred())
         listener.onMessage(socket, "unexpected text after handshake")
         assertNull(socket.closedCode)
+        // Multi-byte UTF-8 text exceeding 128 KiB (44,000 x 3 bytes = 132,000 > 131,072) closes with 1009.
+        listener.onMessage(socket, "あ".repeat(44_000))
+        assertEquals(1009, socket.closedCode)
+        socket.closedCode = null
         listener.onMessage(socket, ByteString.of(*ByteArray(LinkSession.MAX_WS_MESSAGE_BYTES + 1)))
         assertEquals(1009, socket.closedCode)
     }

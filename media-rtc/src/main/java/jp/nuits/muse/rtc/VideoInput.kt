@@ -8,6 +8,7 @@ import jp.nuits.muse.protocol.monotonicMs
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlin.math.sqrt
 
 /** A 24 kHz source can split a 20 ms Opus frame at any sample boundary. */
 internal class VideoInput(threshold: Int) {
@@ -26,6 +27,9 @@ internal class VideoInput(threshold: Int) {
         val silence = ByteArray(MuseOpusEncoder.FRAME_BYTES)
         val pending = ByteArray(silence.size)
         var filled = 0
+        var pendingOutSumSq = 0.0
+        var pendingRawSumSq = 0.0
+        var lastScale = 1.0
         var deadline = monotonicMs().toDouble()
 
         suspend fun pace(frame: ByteArray, eof: Boolean = false) {
@@ -42,18 +46,37 @@ internal class VideoInput(threshold: Int) {
         }
 
         suspend fun emit() {
+            val effectiveScale = if (pendingRawSumSq > 0.0) {
+                maxOf(1.0, sqrt(pendingOutSumSq / pendingRawSumSq))
+            } else {
+                lastScale
+            }
+            pendingOutSumSq = 0.0
+            pendingRawSumSq = 0.0
             if (realtime && gated()) {
+                mic.gated(pending)
                 activity.reset()
                 pace(silence)
                 return
             }
             while (!realtime && gated()) {
+                mic.gated(pending)
                 activity.reset()
                 pace(silence)
             }
-            val frame = mic.prepare(pending.copyOf(), eof = false, now = monotonicMs())
+            val pcmCopy = pending.copyOf()
+            val frame = mic.prepare(
+                pcmCopy,
+                eof = false,
+                now = monotonicMs(),
+                autoGainScale = effectiveScale,
+                sampleRateHz = 48000,
+            )
             if (frame.active) onActive()
-            level(frame.rms, activity.update(frame.rms, filled / 4, source.autoGainScale)) // 48 kHz PCM16 to 24 kHz samples
+            level(
+                frame.rms,
+                activity.update(frame.rms, filled / 4, effectiveScale, pcmCopy, sampleRateHz = 48000),
+            ) // 48 kHz PCM16 to 24 kHz samples
             pace(frame.pcm)
             mic.sent(frame)
         }
@@ -62,11 +85,24 @@ internal class VideoInput(threshold: Int) {
             currentCoroutineContext().ensureActive()
             val pcm = source.nextFrame() ?: break
             require(pcm.size in 2..RealtimeVoiceCall.FRAME_BYTES && pcm.size % 2 == 0) { "Expected a 24 kHz PCM16 frame" }
+            val scale = SpeechActivity.normalizeScale(source.autoGainScale)
+            lastScale = scale
+            val invScaleSq = 1.0 / (scale * scale)
             val upsampled = upsampler.feed(pcm)
             var at = 0
             while (at < upsampled.size) {
                 val count = minOf(upsampled.size - at, pending.size - filled)
                 upsampled.copyInto(pending, filled, at, at + count)
+                var sliceSumSq = 0.0
+                var bi = at
+                val end = at + count
+                while (bi < end) {
+                    val sample = ((upsampled[bi].toInt() and 0xff) or (upsampled[bi + 1].toInt() shl 8)).toShort().toDouble()
+                    sliceSumSq += sample * sample
+                    bi += 2
+                }
+                pendingOutSumSq += sliceSumSq
+                pendingRawSumSq += sliceSumSq * invScaleSq
                 filled += count
                 at += count
                 if (filled == pending.size) {

@@ -229,6 +229,7 @@ class CapturedPcmFrame(
     val nativePcm: ByteArray,
     val nativeSampleRate: Int,
     val autoGainScale: Double = 1.0,
+    val captureLatencyMs: Long = 0L,
 )
 
 /**
@@ -411,12 +412,16 @@ class AndroidMic24kCapture(
         session.conditioner.processInPlace(nativeBytes)
         val gainScale = session.conditioner.lastFrameAutoGainScale
         lastFrameAutoGainScale = gainScale
+        val frameLatencyMs = fixedInputLatencyMs
+            ?: measureInputLatency()?.coerceIn(0L, RealtimeVoiceCall.MAX_DEVICE_LATENCY_MS)
+            ?: 0L
         val pcm24k = session.decimator?.feed(nativeBytes) ?: session.upsampler?.feed(nativeBytes) ?: nativeBytes
         CapturedPcmFrame(
             pcm24k = pcm24k,
             nativePcm = nativeBytes,
             nativeSampleRate = session.rate,
             autoGainScale = gainScale,
+            captureLatencyMs = frameLatencyMs,
         )
     }
 

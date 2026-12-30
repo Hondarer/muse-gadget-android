@@ -226,4 +226,31 @@ class GadgetServiceTest {
         assertEquals(SavedPairingState.VALID, reopened.pairingState().state)
         assertEquals(next, reopened.loadPairing())
     }
+
+    @Test fun slowTeardownAfterUnpairedNotificationPreservesUnpairedDisconnectOutcome() = runTest {
+        for (teardownDelayMs in listOf(0L, 1_250L)) {
+            val localEvents = mutableListOf<ServiceEvent>()
+            val store = store()
+            val service = GadgetService(store, device, onEvent = localEvents::add)
+            val onUnpairedField = LinkSession::class.java.getDeclaredField("onUnpaired").apply {
+                isAccessible = true
+            }
+            service.io = object : Fake(testScheduler) {
+                override suspend fun serve(link: LinkSession, stop: CompletableDeferred<Unit>): LinkOutcome {
+                    @Suppress("UNCHECKED_CAST")
+                    (onUnpairedField.get(link) as () -> Unit).invoke()
+                    if (teardownDelayMs > 0L) delay(teardownDelayMs)
+                    return LinkOutcome.UNPAIRED
+                }
+            }
+            val job = launch { service.run() }
+            advanceTimeBy(teardownDelayMs + 1_500L)
+            service.stop()
+            job.join()
+            val disconnected = localEvents.filterIsInstance<ServiceEvent.Disconnected>().single()
+            assertEquals("delay=$teardownDelayMs must emit UNPAIRED", LinkOutcome.UNPAIRED, disconnected.outcome)
+            assertTrue("delay=$teardownDelayMs must emit Unpaired event", localEvents.contains(ServiceEvent.Unpaired))
+            assertNull(store.loadPairing())
+        }
+    }
 }

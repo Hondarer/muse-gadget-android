@@ -208,4 +208,30 @@ class WakeWordInputTest {
 
         assertNull(buffer.pollTriggeredBufferedFrame())
     }
+
+    @Test fun listenForCallsPropagatesPerFrameAutoGainScaleThroughWakeWordInput() = runBlocking {
+        val detector = Detector(fireAt = 2)
+        val scales = listOf(4.2, 3.8, 5.1, 1.5)
+        var currentScale = 1.0
+        var idx = 0
+        val frames = ArrayDeque(List(4) { i -> ByteArray(1920) { i.toByte() } })
+        val observed = mutableListOf<Pair<Int, Double>>()
+        val reason = detector.listenForCalls(
+            source = {
+                val next = frames.removeFirstOrNull()
+                if (next != null) currentScale = scales[idx++]
+                next
+            },
+            realtime = false,
+            autoGainScale = { currentScale },
+        ) { input ->
+            while (true) {
+                val pcm = input.nextFrame() ?: break
+                observed += pcm.first().toInt() to input.autoGainScale
+            }
+            "remote_stop"
+        }
+        assertEquals("remote_stop", reason)
+        assertEquals(listOf(0 to 4.2, 1 to 3.8, 2 to 5.1, 3 to 1.5), observed)
+    }
 }

@@ -535,12 +535,15 @@ class RealtimeVoiceCall(
             while (!ended && synchronized(playback) { playback.gated }) delay(FRAME_MS)
             if (ended) awaitCancellation()
             val epoch = synchronized(playback) { playback.epoch }
-            val frame = mic.prepare(bytes, eof, monotonicMs())
+            val gainScale = if (eof) 1.0 else source.autoGainScale
+            val frame = mic.prepare(bytes, eof, monotonicMs(), gainScale, RealtimeVoiceCall.SAMPLE_RATE)
             synchronized(playback) {
                 if (frame.active) playback.active()
                 onEvent(VoiceCallEvent.AudioLevel(frame.rms, playback.speaking))
             }
-            if (activity.update(frame.rms, bytes.size / 2, source.autoGainScale)) silenceTimer?.speech()
+            if (activity.update(frame.rms, bytes.size / 2, gainScale, if (eof) null else bytes, RealtimeVoiceCall.SAMPLE_RATE)) {
+                silenceTimer?.speech()
+            }
             if (eof || !live) delay(next - monotonicMs())
             yield()
             if (ended) awaitCancellation()

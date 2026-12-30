@@ -335,8 +335,14 @@ class LinkSession(
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
+            if (ws !== webSocket) return
+            if (text.length > MAX_WS_MESSAGE_BYTES || text.encodeToByteArray().size > MAX_WS_MESSAGE_BYTES) {
+                wsEvents.close(IOException("Noise message too large"))
+                webSocket.close(1009, null)
+                return
+            }
             // Like the Linux client: fatal during the handshake, ignored after it.
-            if (ws === webSocket && !transportActive) {
+            if (!transportActive) {
                 wsEvents.close(IOException("Noise handshake got a text frame"))
             }
         }

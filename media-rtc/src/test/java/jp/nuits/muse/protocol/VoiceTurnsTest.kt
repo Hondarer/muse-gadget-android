@@ -149,8 +149,11 @@ class VoiceTurnsTest {
         turns.suppress("sup1")
         assertFalse(turns.working)
         turns.suppress("sup2")
-        start("s4", "sup2")
+        assertFalse(start("s4", "sup2"))
         assertFalse(turns.working)
+        // Replay of the suppressed submission stays ignored; conflicting item still throws.
+        assertFalse(start("s4", "sup2"))
+        assertThrows(IllegalArgumentException::class.java) { start("s4", "other") }
     }
 
     @Test fun aliasesSettleInOrderWithoutRemovingNewerWork() {

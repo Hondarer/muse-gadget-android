@@ -134,7 +134,7 @@ internal class VoiceTurns(private val emit: (VoiceCallEvent) -> Unit) {
             current = turn
             listener?.onInputCommitted(turn)
         }
-        return true
+        return !isSuppressed
     }
 
     private fun settle(id: String): Boolean {
