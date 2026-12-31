@@ -83,7 +83,8 @@ FEATURES = [
      "disablingListeningCancelsTheWakeCallAndStopsCapture failedCleanupAndCancellationStopListeningAndNoWakeNeverInvokes "
      "feedPcmDispatchesLittleEndianSamplesAcrossSupportedRates playbackSuppressionClearsPreRollAndResumesDetectionCleanly "
      "preRollFrameBufferPreservesPerFrameAutoGainScaleAcrossTrimAndPoll "
-     "listenForCallsPropagatesPerFrameAutoGainScaleThroughWakeWordInput"),
+     "listenForCallsPropagatesPerFrameAutoGainScaleThroughWakeWordInput "
+     "bundledModelMatchesManifestAttributionAndJniLibraries"),
     ("",
      "",
      "AvatarSync soundPlayCommand AndroidSoundPlayer PlaybackEchoGuard",
