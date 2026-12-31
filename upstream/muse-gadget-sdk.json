@@ -1,9 +1,9 @@
 {
   "repo": "https://github.com/meta/muse-gadget-sdk.git",
   "branch": "main",
-  "baselineCommit": "3c2802e451b3dc7c1a7215424efe907a393e18e6",
-  "baselineCommitDate": "2026-12-30T08:21:59-08:00",
-  "baselineSubject": "esp32: keep one personal animation frame across a display refresh (#1018)",
+  "baselineCommit": "85de4517137af1b21074e2a78fd926773b4d42a0",
+  "baselineCommitDate": "2026-12-31T06:17:32-08:00",
+  "baselineSubject": "esp32: add an opt-in read-only AXP2101 charger snapshot (#1036)",
   "scopeRules": [
     {
       "patterns": [
