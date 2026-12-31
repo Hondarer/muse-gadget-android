@@ -255,9 +255,17 @@ def build(abi: str, target: str) -> None:
 
         pte = BUNDLED_PTE
         model = json.loads(pte.with_suffix(".json").read_text(encoding="utf-8"))
+        if model.get("smoke", False):
+            raise RuntimeError(f"{pte.name} is a smoke-test artifact and must not be bundled")
         if sha256_file(pte) != model["pte_sha256"] or pte.stat().st_size != model["pte_size"]:
             raise RuntimeError(f"{pte.name} does not match its model manifest")
-        if model["state_bytes"] != upstream_model["state_bytes"] or model["input"] != upstream_model["input"]:
+        state_spec = lambda m: [(s["shape"], s["dtype"], s["zero_point"]) for s in m["state"]]
+        contract_keys = ("input", "output", "state_bytes", "frontend")
+        if (
+            any(model[k] != upstream_model[k] for k in contract_keys)
+            or state_spec(model) != state_spec(upstream_model)
+            or model["executorch"]["esp_idf_component"] != upstream_model["executorch"]["esp_idf_component"]
+        ):
             raise RuntimeError(f"{pte.name} does not match the upstream wake-word runner contract")
         pte_posix = pte.as_posix()
         pte_asm = (WW_DIR / "hey_muse_pte.S.in").read_text(encoding="utf-8")

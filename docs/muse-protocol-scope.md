@@ -95,7 +95,7 @@ uv run --frozen --project tools/interop python scripts/build_opus.py
 uv run --frozen --project tools/interop python scripts/build_wakeword.py --commit $sha
 ```
 
-`build_wakeword.py` は上流 `esp32/components/muse_wakeword/models/hey_muse.pte` の SHA-256 を検査したうえで、Android 同梱の日英対応モデル（`native/wakeword/models/hey_muse_ja_en.pte`）を `libmuse_wakeword.so` に埋め込む。`licenses/` 内の同梱文書も比較し、モデル変更時には `licenses/wakeword/ATTRIBUTION.md` と `THIRD_PARTY_NOTICES.md` を更新する。
+`build_wakeword.py` は上流 `esp32/components/muse_wakeword/models/hey_muse.pte` の SHA-256 と入出力・6 状態・フロントエンド・ExecuTorch 版の契約一致を検査したうえで、Android 同梱の日英対応モデル（`native/wakeword/models/hey_muse_ja_en.pte`）を `libmuse_wakeword.so` に埋め込む。上流の英語専用モデル重み・帰属文書（`esp32/components/muse_wakeword/models/*`）は除外対象とし、上流の重み更新時に `hey_muse_ja_en.pte` や `licenses/wakeword/ATTRIBUTION.md` を上流ファイルで上書きしない。ランナー契約や ExecuTorch 版が変更された場合は `tools/wakeword_training/` で日英モデルを再エクスポートまたは再学習し、`licenses/wakeword/ATTRIBUTION.md`・`THIRD_PARTY_NOTICES.md` と両 ABI の `.so` を更新する。
 再生成後は上の検証を再実行する。端末での録音・再生・デコード・BLE 通知と実際の検出精度は JVM テストの対象外。
 
 ## 発行前の確認
