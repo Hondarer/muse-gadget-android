@@ -95,7 +95,7 @@ uv run --frozen --project tools/interop python scripts/build_opus.py
 uv run --frozen --project tools/interop python scripts/build_wakeword.py --commit $sha
 ```
 
-`licenses/` 内の同梱文書も比較し、モデル変更時には `esp32/components/muse_wakeword/models/ATTRIBUTION.md` の変更を反映する。
+`build_wakeword.py` は上流 `esp32/components/muse_wakeword/models/hey_muse.pte` の SHA-256 を検査したうえで、Android 同梱の日英対応モデル（`native/wakeword/models/hey_muse_ja_en.pte`）を `libmuse_wakeword.so` に埋め込む。`licenses/` 内の同梱文書も比較し、モデル変更時には `licenses/wakeword/ATTRIBUTION.md` と `THIRD_PARTY_NOTICES.md` を更新する。
 再生成後は上の検証を再実行する。端末での録音・再生・デコード・BLE 通知と実際の検出精度は JVM テストの対象外。
 
 ## 発行前の確認
