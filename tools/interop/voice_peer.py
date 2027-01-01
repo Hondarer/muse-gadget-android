@@ -161,7 +161,8 @@ def verify_voice(kt):
     assert [frame[0] for frame in inputs["finite"] if any(frame)] == [1, 2, 3, 4], actual["finite"]
     assert actual["finite"]["gated"] == 0 and actual["finite"]["sent"] == 4 * 960, actual["finite"]
     assert actual["replies"]["events"] == [
-        "Ready", "ResponseStarted(responseId=r1)", "WorkingChanged(working=true)",
+        "Ready", "caller-started:in", "caller-delta:in:hi", "caller-stopped:in", "caller-done:in:hi",
+        "ResponseStarted(responseId=r1)", "WorkingChanged(working=true)",
         "TranscriptDelta(responseId=r1, text=hello)", "audio:r1:0", "ResponseDone(responseId=r1, status=completed)",
         "ResponseStarted(responseId=r2)", "audio:r1:1", "WorkingChanged(working=false)",
     ], actual["replies"]
@@ -195,6 +196,9 @@ def records(name, cid):
     if name == "replies":
         return b"".join(map(line, [
             ready, dict(type="input_audio_buffer.speech_started", item_id="in"),
+            dict(type="conversation.item.input_audio_transcription.delta", item_id="in", delta="hi"),
+            dict(type="input_audio_buffer.speech_stopped", item_id="in"),
+            dict(type="conversation.item.input_audio_transcription.completed", item_id="in", transcript="hi"),
             dict(type="response.created", response=dict(id="r1")),
             dict(type="response.output_audio_transcript.delta", delta="hello"), sound,
             dict(type="hatch.voice.turn_started", submission_message_id="a", item_id="in"),
