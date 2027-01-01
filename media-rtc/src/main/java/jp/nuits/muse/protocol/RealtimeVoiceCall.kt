@@ -306,6 +306,14 @@ class RealtimeVoiceCall(
         turns.listener = listener
     }
 
+    private var userSpeech: UserSpeechListener? = null
+
+    /** Register before starting the call. */
+    fun setUserSpeechListener(listener: UserSpeechListener?) {
+        check(!::playback.isInitialized)
+        userSpeech = listener
+    }
+
     private val ready = CompletableDeferred<Unit>()
     private val stop = CompletableDeferred<String>()
     private lateinit var playback: VoicePlayback
@@ -435,6 +443,7 @@ class RealtimeVoiceCall(
 
     private fun handle(event: JSONObject): Boolean {
         val kind = event.opt("type") as? String ?: throw IOException("Voice event has no type")
+        userSpeech?.onServerEvent(event)
         if (kind == "hatch.voice.input_suppressed") {
             turns.suppress(ReplyGate.identifier(event.opt("item_id")))
         }
