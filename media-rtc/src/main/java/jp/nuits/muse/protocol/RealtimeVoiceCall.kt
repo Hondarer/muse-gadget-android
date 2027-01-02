@@ -306,12 +306,12 @@ class RealtimeVoiceCall(
         turns.listener = listener
     }
 
-    private var userSpeech: UserSpeechListener? = null
+    private var userSpeech: UserSpeech? = null
 
     /** Register before starting the call. */
     fun setUserSpeechListener(listener: UserSpeechListener?) {
         check(!::playback.isInitialized)
-        userSpeech = listener
+        userSpeech = listener?.let { UserSpeech(it, turns) }
     }
 
     private val ready = CompletableDeferred<Unit>()
@@ -443,11 +443,16 @@ class RealtimeVoiceCall(
 
     private fun handle(event: JSONObject): Boolean {
         val kind = event.opt("type") as? String ?: throw IOException("Voice event has no type")
-        userSpeech?.onServerEvent(event)
-        if (kind == "hatch.voice.input_suppressed") {
-            turns.suppress(ReplyGate.identifier(event.opt("item_id")))
-        }
         if (isInputStopped && kind == "input_audio_buffer.speech_started") return true
+        if (kind == "hatch.voice.input_suppressed") {
+            val item = ReplyGate.identifier(event.opt("item_id"))
+            if (item != null) {
+                val fresh = turns.suppress(item)
+                if (fresh && ready.isCompleted) userSpeech?.suppressed(item)
+            }
+        } else if (ready.isCompleted) {
+            userSpeech?.onServerEvent(event)
+        }
         when (kind) {
             "error" -> {
                 val error = requireNotNull(event.optJSONObject("error")) { "Invalid voice error event" }

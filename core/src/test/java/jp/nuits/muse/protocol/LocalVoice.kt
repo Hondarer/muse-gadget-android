@@ -86,6 +86,7 @@ internal fun exerciseVoice(p: JSONObject): JSONObject = runBlocking {
                 if (name == "ready-observer" && event is VoiceCallEvent.Ready) error("observer")
             }
             call.setUserSpeechListener(object : UserSpeechListener {
+                override fun onSpeechSuppressed(itemId: String) { events.put("caller-suppressed:$itemId") }
                 override fun onSpeechStarted(itemId: String) { events.put("caller-started:$itemId") }
                 override fun onSpeechStopped(itemId: String) { events.put("caller-stopped:$itemId") }
                 override fun onTranscriptDelta(itemId: String, text: String) { events.put("caller-delta:$itemId:$text") }
